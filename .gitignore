@@ -14,5 +14,6 @@ app/data-check/
 app/names.json
 
 # 含凭证的配置（用 config.example.json 作模板）
-app/push/config.json
+# app/push/config.json
 app/push/state.json
+# progress.json
