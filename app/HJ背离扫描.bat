@@ -4,6 +4,6 @@ cd /d "%~dp0"
 echo.
 echo === HJ10 Divergence Scanner ===
 echo.
-node hj-pivot-scanner.mjs %*
+node --max-old-space-size=8192 hj-pivot-scanner.mjs %*
 echo.
 pause

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 混合数据源 —— 本地历史 + 实时当日。
  *
  * 设计依据（用户的实际工作流）：
@@ -185,7 +185,17 @@ export async function fetchBarsHybrid(options) {
 
       // 4) 合并当天最新数据
       combined = mergeBars(combined, probe);
-      if (combined.length > 0) results.set(target.symbol, combined);
+
+      // 流式模式：交给回调处理完即丢弃，不留在 results 里（省内存）
+      if (typeof options.onBars === 'function') {
+        try {
+          await options.onBars(target, combined);
+        } catch {
+          // 单个标的回调失败不影响整体
+        }
+      } else if (combined.length > 0) {
+        results.set(target.symbol, combined);
+      }
       if (local.length > 0 && probe.length > 0) merged += 1;
       else if (local.length > 0) localOnly += 1;
       if (patched > 0) {

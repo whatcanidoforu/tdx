@@ -1,6 +1,6 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-node intraday-monitor.mjs
+node --max-old-space-size=8192 intraday-monitor.mjs
 echo.
 pause

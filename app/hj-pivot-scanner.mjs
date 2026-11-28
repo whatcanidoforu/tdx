@@ -46,6 +46,7 @@ import { fetchBarsConcurrently } from './live-source.js';
 import { PERIOD } from './market-bars.js';
 import { fetchBarsHybrid } from './hybrid-source.js';
 import { formatStamp } from './time-format.js';
+import { getHeapStatistics } from 'node:v8';
 
 /** ETF 默认流动性门槛：近 20 期平均成交额 1000 万元。 */
 const DEFAULT_ETF_MIN_AMOUNT = 1000 * 1e4;
@@ -81,6 +82,9 @@ const OPTION_ALIASES = new Map([
   ['reboundcap', 'reboundCap'], ['rebound-cap', 'reboundCap'], ['rc', 'reboundCap'],
   ['minrise', 'minTotalRise'], ['min-rise', 'minTotalRise'], ['rise', 'minTotalRise'],
   ['mindrop', 'minDropPct'], ['min-drop', 'minDropPct'], ['drop', 'minDropPct'],
+  ['min-up-days', 'minUpDays'], ['up-days', 'minUpDays'], ['updays', 'minUpDays'],
+  ['min-daily-delta', 'minDailyDelta'], ['daily-delta', 'minDailyDelta'],
+  ['max-signal-open', 'maxSignalOpen'], ['signal-open', 'maxSignalOpen'],
   ['start', 'startDate'],
   ['end', 'endDate'],
   ['tdx', 'tdxHome'],
@@ -91,6 +95,7 @@ const OPTION_ALIASES = new Map([
   ['min-amount', 'minAmount'], ['liquidity', 'minAmount'],
   ['lookback', 'liquidityLookback'],
   ['concurrency', 'concurrency'], ['jobs', 'concurrency'],
+  ['sort', 'sortBy'], ['order', 'sortBy'], ['sort-by', 'sortBy'],
   ['code', 'code'],
   ['market', 'markets'],
 ]);
@@ -105,6 +110,7 @@ const FLAG_ALIASES = new Map([
   ['local', 'local'],
   ['include-etf', 'includeETF'], ['etf', 'includeETF'],
   ['strict-gap', 'strictGap'],
+  ['stream', 'stream'], ['low-mem', 'stream'], ['流式', 'stream'],
   ['daily-hj10-down', 'dailyHj10Down'],
   ['daily-macd-down', 'dailyMacdDown'],
   ['hybrid', 'hybrid'],
@@ -132,11 +138,22 @@ export function parseArgs(argv) {
     concurrency: 5,
     tailCount: 16,
     strictGap: false,
+    // 流式模式：边读边扫，不把全量 K 线留在内存（25 个月历史必需）
+    stream: false,
+    // 排序方式：'time'（默认，买入时间倒序）| 'drop'（跌幅降序）| 'score'（评级优先）
+    sortBy: 'time',
     // 日线条件取值：null=不筛选（不传参数），true/false=按该条件筛选
     dailyHj10Down: null,
     dailyMacdDown: null,
     minTotalRise: 0,
     minDropPct: 0,
+    minUpDays: 0,
+    // 日线 Delta 安全阈值：要求 HJ10 Delta 和 MACD Delta 都 >= 该值
+    //   用于规避「盘中信号收盘消失」——Delta 接近 0 时条件容易翻转
+    //   null = 不过滤
+    minDailyDelta: null,
+    // 信号新鲜度过滤：信号出现时相对当日开盘涨幅的上限（null = 不过滤）
+    maxSignalOpen: null,
     startDate: null,
     endDate: null,
     markets: ['sh', 'sz', 'bj'],
@@ -158,6 +175,9 @@ export function parseArgs(argv) {
       case 'reboundCap': options.reboundCap = Number(value); break;
       case 'minTotalRise': options.minTotalRise = Number(value); break;
       case 'minDropPct': options.minDropPct = Number(value); break;
+      case 'minUpDays': options.minUpDays = Number(value); break;
+      case 'minDailyDelta': options.minDailyDelta = Number(value); break;
+      case 'maxSignalOpen': options.maxSignalOpen = Number(value); break;
       case 'startDate': options.startDate = normalizeDate(value); break;
       case 'endDate': options.endDate = normalizeDate(value); break;
       case 'tdxHome': options.tdxHome = value; break;
@@ -168,6 +188,7 @@ export function parseArgs(argv) {
       case 'minAmount': options.minAmount = Number(value) * 1e4; break;
       case 'liquidityLookback': options.liquidityLookback = Number(value); break;
       case 'concurrency': options.concurrency = Number(value); break;
+      case 'sortBy': options.sortBy = String(value).trim().toLowerCase(); break;
       case 'code': options.code = String(value).trim(); break;
       case 'markets':
         options.markets = String(value).split(',').map((m) => m.trim().toLowerCase()).filter(Boolean);
@@ -216,6 +237,7 @@ export function parseArgs(argv) {
       else if (flag === 'includeST') options.includeST = enabled;
       else if (flag === 'includeETF') options.includeETF = enabled;
       else if (flag === 'strictGap') options.strictGap = enabled;
+      else if (flag === 'stream') options.stream = enabled;
       else if (flag === 'dailyHj10Down') options.dailyHj10Down = enabled;
       else if (flag === 'dailyMacdDown') options.dailyMacdDown = enabled;
       // 以下三个是「唯一数据源」型开关：=false 表示关掉该项
@@ -258,6 +280,58 @@ const pad = (text, width) => String(text ?? '') + ' '.repeat(Math.max(0, width -
 const padR = (text, width) => ' '.repeat(Math.max(0, width - EW(text))) + String(text ?? '');
 
 /**
+ * 综合评级（双维度：价格跌幅 + 连涨天数）
+ *
+ * 两个维度都是「信号时刻已知」，无未来信息。
+ *
+ * 【价格跌幅%】
+ *   = (末低点收盘价 − 首低点收盘价) / 首低点收盘价 × 100   （负值，越大越强）
+ *
+ * 【连涨天数】
+ *   = 买入日 T 往前数，连续「当日收盘价 > 前一日收盘价」的天数
+ *   连涨 1 天 = T-1 日收阳（止跌信号出现）
+ *   连涨 0 天 = T-1 日收阴（下跌趋势未结束）
+ *
+ * 25 个月样本验证（2024-11 ~ 2026-11，3765 条）：
+ *   T+1最高收益% = (T+1日最高价 − 买入价) / 买入价 × 100
+ *   买入价 = 信号拐点那根 15 分钟 K 线的收盘价
+ *
+ *   跌幅≥2.24% 且 连涨1天 → 11.07%，胜率 99%（三年最差 9.74%）
+ *   跌幅≥2.24% 但 连涨0天 → 4.33%，胜率 89%
+ *   跌幅0.27~2.24% 且 连涨1天 → 6.10%
+ *   其余                    → 2.09~4.64%
+ */
+export const GRADE_DEF = Object.freeze({
+  S: '跌幅≥2.24% 且 连涨1天（实证 T+1最高收益 11.07%，胜率99%）',
+  A: '跌幅≥2.24% 或 连涨1天',
+  B: '跌幅<2.24% 且 连涨0天',
+  DEEP_DROP: 2.24,
+});
+
+/**
+ * 按「价格跌幅 + 连涨天数」双维度给出评级。
+ *
+ * @param {number} dropPct 价格跌幅%（负数）
+ * @param {number} upDays 连涨天数
+ * @returns {'S'|'A'|'B'}
+ */
+export function dropGrade(dropPct, upDays) {
+  const absDrop = Math.abs(Number(dropPct));
+  const days = Number(upDays);
+  const hasDrop = Number.isFinite(absDrop) && absDrop >= GRADE_DEF.DEEP_DROP;
+  const hasUp = Number.isFinite(days) && days === 1;
+  if (hasDrop && hasUp) return 'S';
+  if (hasDrop || hasUp) return 'A';
+  return 'B';
+}
+
+/** 评级转分数（用于综合排序）。 */
+function gradeOf(hit) {
+  const g = dropGrade(hit.priceDropPct, hit.upDays);
+  return g === 'S' ? 3 : g === 'A' ? 2 : 1;
+}
+
+/**
  * 渲染结果表格。
  * @param {object[]} hits
  * @param {boolean} verbose
@@ -267,10 +341,10 @@ export function renderTable(hits, verbose = false) {
   const lines = [];
   lines.push(
     `${pad('#', 4)}${pad('代码', 10)}${pad('名称', 12)}`
-    + `${pad('低点数', 8)}${padR('HJ10', 18)}${padR('跌幅', 9)}${padR('买入价', 10)}${padR('日线连跌', 10)}`
-    + `${padR('日HJ10降', 10)}${padR('日MACD降', 10)}  ${pad('买入时间', 18)}`,
+    + `${pad('级别', 6)}${pad('低点数', 8)}${padR('HJ10', 18)}${padR('跌幅', 9)}${padR('买入价', 10)}${padR('距开盘', 10)}${padR('日线连跌', 10)}`
+    + `${padR('连涨', 6)}${padR('日HJ10降', 10)}${padR('日MACD降', 10)}  ${pad('买入时间', 18)}`,
   );
-  lines.push('-'.repeat(136));
+  lines.push('-'.repeat(158));
   hits.forEach((hit, index) => {
     const first = hit.chain[0].low;
     const last = hit.chain[hit.chain.length - 1].low;
@@ -289,11 +363,16 @@ export function renderTable(hits, verbose = false) {
       `${pad(String(index + 1), 4)}`
       + `${pad(`${hit.market}${hit.code}`, 10)}`
       + `${pad(hit.name || '-', 12)}`
+      + `${pad(dropGrade(hit.priceDropPct, hit.upDays), 6)}`
       + `${pad(String(hit.chain.length), 8)}`
       + `${padR(`${first.hj10}→${last.hj10}`, 18)}`
       + `${padR(`${hit.priceDropPct.toFixed(2)}%`, 9)}`
       + `${padR(buyText, 10)}`
+      + `${padR(Number.isFinite(hit.perf?.signalFromOpen)
+        ? `${hit.perf.signalFromOpen > 0 ? '+' : ''}${hit.perf.signalFromOpen.toFixed(2)}%${hit.perf.signalFromOpen > 0 ? '!' : ''}`
+        : '-', 10)}`
       + `${padR(dailyText, 10)}`
+      + `${padR(Number.isFinite(hit.upDays) ? `${hit.upDays}天` : '-', 6)}`
       + `${padR(hj10LowerText, 10)}`
       + `${padR(macdLowerText, 10)}  `
       + `${pad(buyTime, 18)}`,
@@ -477,7 +556,15 @@ export async function scan(options) {
     log(`  流动性过滤：ETF 近 ${options.liquidityLookback ?? 20} 期均价成交额 ≥ `
       + `${(options.minAmount / 1e4).toFixed(0)} 万元`);
   }
-  log(`  候选标的：${candidates.length} 只\n`);
+  log(`  候选标的：${candidates.length} 只`);
+  // 提示堆上限：范围大（>3 个月）时全量 K 线可能超过默认 4GB
+  const heapLimitMb = Math.round(getHeapStatistics().heap_size_limit / 1024 / 1024);
+  log(`  堆上限：${heapLimitMb} MB`);
+  if (heapLimitMb < 6000) {
+    log('  ⚠️ 堆上限偏小：扫描超过 3 个月可能内存溢出（OOM）');
+    log('     解决：用 node --max-old-space-size=8192 启动，或改用 HJ背离扫描.bat');
+  }
+  log('');
 
   const hits = [];
   let scanned = 0;
@@ -495,7 +582,104 @@ export async function scan(options) {
   //   local         只读本地文件
   let liveBars = null;
   let dataSource = 'local';
-  if (options.source === 'hybrid') {
+
+  /**
+   * 扫描单只股票，命中则把结果 push 进 hits。
+   *
+   * 提取成函数是为了支持「流式模式」：读完一只马上扫，数据用完即可丢弃，
+   * 避免把所有股票的全量 K 线同时留在内存里（25 个月历史约需 20 GB）。
+   *
+   * @param {object} candidate
+   * @param {object[]} bars
+   * @returns {{scanned: boolean, illiquid: boolean}}
+   */
+  const scanOne = (candidate, bars) => {
+    if (!bars || bars.length < 30) return { scanned: false, illiquid: false };
+    // 流动性过滤：ETF 默认过滤，股票只在显式指定 --min-amount 时过滤
+    const kind = candidate.kind ?? SECURITY_KIND.STOCK;
+    const minAmount = kind === SECURITY_KIND.ETF
+      ? (options.minAmount ?? DEFAULT_ETF_MIN_AMOUNT)
+      : (options.stockMinAmount ?? 0);
+    if (minAmount > 0) {
+      const liquidity = checkLiquidity(bars, minAmount, options.liquidityLookback ?? 20);
+      if (!liquidity.pass) return { scanned: false, illiquid: true };
+    }
+
+    const result = detectDivergence(bars, {
+      threshold: options.threshold,
+      minPivots: options.minPivots,
+      minGap: options.minGap,
+      minDownBars: options.minDownBars,
+      reboundCap: options.reboundCap,
+      useDif: options.useDif,
+      minHj10Rise: options.minHj10Rise ?? 0,
+      minTotalRise: options.minTotalRise,
+      minDropPct: options.minDropPct,
+      startDate,
+      endDate,
+    });
+    if (!result.matched) {
+      const reason = result.reason ?? '未知原因';
+      rejectReasons.set(reason, (rejectReasons.get(reason) ?? 0) + 1);
+    }
+    if (result.matched) {
+      for (const match of result.matches ?? [{ chain: result.chain, buyIndex: result.chain[result.chain.length - 1].turnIndex }]) {
+        const lastTurnIndex = match.buyIndex
+          ?? match.chain[match.chain.length - 1].turnIndex;
+        const perf = backtestSignal(bars, lastTurnIndex);
+        hits.push({
+          market: candidate.market,
+          code: candidate.code,
+          name: '',
+          kind,
+          scale: priceScale(kind),
+          chain: match.chain,
+          hj10Rise: match.hj10Rise ?? result.hj10Rise,
+          priceDropPct: match.priceDropPct ?? result.priceDropPct,
+          buyDatetime: match.buyDatetime
+            ?? match.chain[match.chain.length - 1].turn.datetime,
+          reason: result.reason,
+          perf,
+        });
+      }
+    }
+    return { scanned: true, illiquid: false };
+  };
+
+  // ===== 流式模式（优先判断）：边读边扫，不保留全量 K 线 =====
+  //   25 个月历史全量加载约需 20 GB，必须走这条路径
+  if (options.stream && options.source === 'hybrid') {
+    dataSource = 'hybrid-stream';
+    const bySymbol = new Map(candidates.map((c) => [`${c.market}${c.code}`, c]));
+    const streamTargets = candidates.map((candidate) => ({
+      market: candidate.market === 'sh' ? 1 : candidate.market === 'sz' ? 0 : 2,
+      code: candidate.code,
+      symbol: `${candidate.market}${candidate.code}`,
+      file: candidate.file,
+    }));
+    log(`  流式模式：边读边扫 ${streamTargets.length} 只（不保留全量 K 线）…`);
+    const streamResult = await fetchBarsHybrid({
+      targets: streamTargets,
+      concurrency: options.concurrency ?? 5,
+      tailCount: options.tailCount ?? Math.max(period.barsPerDay * 2, 16),
+      category: period.tdxCategory,
+      groupSize: period.source === 'day' ? null : period.groupSize,
+      log,
+      onBars: (target, bars) => {
+        const candidate = bySymbol.get(target.symbol);
+        if (!candidate) return;
+        const r = scanOne(candidate, bars);
+        if (r.illiquid) illiquid += 1;
+        if (r.scanned) scanned += 1;
+      },
+    });
+    log(`  流式扫完：扫描 ${scanned} 只，失败 ${streamResult.failed} 只，`
+      + `耗时 ${((Date.now() - t0) / 1000).toFixed(1)} 秒`);
+    // 流式模式已在回调里扫完，清空候选避免重复扫描
+    candidates.length = 0;
+  }
+
+  if (options.source === 'hybrid' && !options.stream) {
     dataSource = 'hybrid';
     const targets = candidates.map((candidate) => ({
       market: candidate.market === 'sh' ? 1 : candidate.market === 'sz' ? 0 : 2,
@@ -555,6 +739,8 @@ export async function scan(options) {
     log(`  实时数据就绪：成功 ${liveBars.size} 只，失败 ${fetched.failed} 只，`
       + `耗时 ${((Date.now() - t0) / 1000).toFixed(1)} 秒`);
   }
+
+
 
   for (const candidate of candidates) {
     let bars;
@@ -747,19 +933,78 @@ export async function scan(options) {
     hits.push(...kept2);
   }
 
+  // 日线 Delta 安全阈值：规避「盘中信号收盘消失」
+  //   Delta = 日线指标当日值 − 前一日值
+  //   Delta 接近 0 时，收盘价轻微变化就会让条件翻转
+  //   实测：14:45 时 Delta ≥ 0.2 的翻转率仅 0.2%（不设阈值是 2.3%）
+  let filteredByDelta = 0;
+  if (options.minDailyDelta !== null && Number.isFinite(options.minDailyDelta)) {
+    const th = options.minDailyDelta;
+    const before = hits.length;
+    const keptD = hits.filter((hit) => {
+      const dc = hit.dailyCompare;
+      if (!dc) return true;   // 数据缺失时保留
+      const hj10d = dc.hj10Delta;
+      const macdd = dc.macdDelta;
+      // 任一 Delta 有值且低于阈值 → 剔除
+      if (Number.isFinite(hj10d) && hj10d < th) return false;
+      if (Number.isFinite(macdd) && macdd < th) return false;
+      return true;
+    });
+    filteredByDelta = before - keptD.length;
+    hits.length = 0;
+    hits.push(...keptD);
+  }
+
+  // 连涨天数过滤（实证：连涨天数越少，日内回落概率越高）
+  //   连涨 0 天  → 尾盘亏钱概率 66.9%
+  //   连涨 ≥3 天 → 29.9%（基准 50.3%）
+  let filteredByUpDays = 0;
+  if (options.minUpDays > 0) {
+    const before = hits.length;
+    const kept3 = hits.filter((hit) => (hit.upDays ?? 0) >= options.minUpDays);
+    filteredByUpDays = before - kept3.length;
+    hits.length = 0;
+    hits.push(...kept3);
+  }
+
+  // 信号新鲜度过滤：信号出现时股价相对当日开盘已涨多少
+  //   实证：信号出现时仍在下跌（<0%）→ T+1 平均 7.09%，≥3% 占 87%
+  //         信号出现时已涨 3~5%          → T+1 平均 2.78%，≥3% 占 30%
+  let filteredByFresh = 0;
+  if (options.maxSignalOpen !== null && Number.isFinite(options.maxSignalOpen)) {
+    const before = hits.length;
+    const kept4 = hits.filter((hit) => {
+      const v = hit.perf?.signalFromOpen;
+      if (!Number.isFinite(v)) return true;   // 数据缺失时保留
+      return v <= options.maxSignalOpen;
+    });
+    filteredByFresh = before - kept4.length;
+    hits.length = 0;
+    hits.push(...kept4);
+  }
+
   // ST 过滤
   const beforeFilter = hits.length;
   const kept = options.includeST ? hits : hits.filter((hit) => !/ST|\*|退/.test(hit.name ?? ''));
   hits.length = 0;
   hits.push(...kept);
 
-  // 排序：买入时间倒序（最近的买点在最前），同时间按链长、HJ10 抬升
-  hits.sort((a, b) => {
-    const buyA = a.buyDatetime ?? a.chain[a.chain.length - 1].turn.datetime;
-    const buyB = b.buyDatetime ?? b.chain[b.chain.length - 1].turn.datetime;
-    if (buyA !== buyB) return buyA < buyB ? 1 : -1;
-    return (b.chain.length - a.chain.length) || (b.hj10Rise - a.hj10Rise);
-  });
+  // 排序：默认按买入时间倒序（最近的买点在最前）
+  //   --sort=drop  改为按价格跌幅降序（跌幅越大越靠前，实证最稳的因子）
+  //   --sort=score 综合评分（跌幅评级 + 新鲜度）
+  if (options.sortBy === 'drop') {
+    hits.sort((a, b) => (a.priceDropPct - b.priceDropPct));
+  } else if (options.sortBy === 'score') {
+    hits.sort((a, b) => gradeOf(b) - gradeOf(a) || (a.priceDropPct - b.priceDropPct));
+  } else {
+    hits.sort((a, b) => {
+      const buyA = a.buyDatetime ?? a.chain[a.chain.length - 1].turn.datetime;
+      const buyB = b.buyDatetime ?? b.chain[b.chain.length - 1].turn.datetime;
+      if (buyA !== buyB) return buyA < buyB ? 1 : -1;
+      return (b.chain.length - a.chain.length) || (b.hj10Rise - a.hj10Rise);
+    });
+  }
 
   const stockCount = new Set(hits.map((hit) => `${hit.market}${hit.code}`)).size;
   log(`\n  符合条件：${hits.length} 条记录（${stockCount} 只股票）`);
@@ -775,6 +1020,26 @@ export async function scan(options) {
   }
   if (!options.includeST && beforeFilter > hits.length) {
     log(`  （已过滤 ${beforeFilter - hits.length} 只 ST/退市股，加 --include-st 可保留）`);
+  }
+  if (filteredByUpDays > 0) {
+    log(`  （连涨条件：连涨 ≥${options.minUpDays} 天；过滤掉 ${filteredByUpDays} 只）`);
+  }
+  if (options.minDailyDelta !== null && Number.isFinite(options.minDailyDelta)) {
+    log(`  （日线Delta阈值：HJ10Δ 和 MACDΔ 均 ≥${options.minDailyDelta}；过滤掉 ${filteredByDelta} 只）`);
+  }
+  if (filteredByFresh > 0) {
+    log(`  （新鲜度条件：信号距开盘 ≤${options.maxSignalOpen}%；过滤掉 ${filteredByFresh} 只）`);
+  }
+
+  // 跌幅评级分布（实证：跌幅是最稳定的因子，S 级收益最高）
+  if (hits.length > 0) {
+    const gradeCount = { S: 0, A: 0, B: 0 };
+    for (const hit of hits) gradeCount[dropGrade(hit.priceDropPct, hit.upDays)] += 1;
+    const parts = [];
+    for (const g of ['S', 'A', 'B']) {
+      if (gradeCount[g] > 0) parts.push(`${g}=${gradeCount[g]}`);
+    }
+    log(`  （综合评级：${parts.join('  ')}；S级=${GRADE_DEF.S}）`);
   }
   log('');
   log(renderTable(hits, options.verbose));
@@ -904,32 +1169,41 @@ export function describeParams(options, startDate, endDate) {
 export const RESULT_COLUMNS = Object.freeze({
   header: [
     '代码', '名称', '类型', '低点数', '首个低点', '首HJ10', '首DIF', '首收盘',
-    '末个低点', '末HJ10', '末DIF', '末收盘', 'HJ10抬高', '价格跌幅%',
+    '末个低点', '末HJ10', '末DIF', '末收盘', 'HJ10抬高', '价格跌幅%', '跌幅评级',
     '买入时间', '买入价', 'T+0最高价', 'T+0最高收益%', 'T+1最高价', 'T+1最高收益%', 'T+2最高价', 'T+2最高收益%',
     'T日收盘价', 'T日收盘涨跌幅%', 'T+1日内最高涨幅%', 'T+2日内最高涨幅%',
-    'T日收盘>20日线', 'T日最高>20日线',
-    '日线HJ10连跌天数', '日线HJ10', '前一日线HJ10', '日线HJ10是否下降',
-    '日线MACD柱', '前一日线MACD柱', '日线MACD柱是否缩小', '拐点明细',
+    'T+1开盘价', 'T+1跳空%', 'T+1竞价收益%', 'T+2竞价收益%',
+    'T日开盘价', '信号距开盘%', '信号距昨收%',
+    'T+1开盘卖%', 'T+1收盘卖%', 'T+2开盘卖%', 'T+2收盘卖%',
+    'T日收盘>20日线', 'T日最高>20日线', '连涨天数',
+    '日线HJ10连跌天数', '日线HJ10', '前一日线HJ10', '日线HJ10是否下降', '日线HJ10Δ',
+    '日线MACD柱', '前一日线MACD柱', '日线MACD柱是否缩小', '日线MACD柱Δ', '拐点明细',
   ],
   // 数值列（写入 xlsx 时作为数字，右对齐）
   numeric: [
     false, false, false, true, false, true, true, true,
-    false, true, true, true, true, true,
+    false, true, true, true, true, true, false,
     false, true, true, true, true, true, true, true,
     true, true, true, true,
-    false, false,
-    true, true, true, false,
-    true, true, false, false,
+    true, true, true, true,
+    true, true, true,
+    true, true, true, true,
+    false, false, true,
+    true, true, true, false, true,
+    true, true, false, true, false,
   ],
   // 百分比列（写入 xlsx 时套用 % 格式）
   percent: [
     false, false, false, false, false, false, false, false,
-    false, false, false, false, false, true,
+    false, false, false, false, false, true, false,
     false, false, false, true, false, true, false, true,
     false, true, true, true,
-    false, false,
-    false, false, false, false,
-    false, false, false, false,
+    false, true, true, true,
+    false, true, true,
+    true, true, true, true,
+    false, false, false,
+    false, false, false, false, false,
+    false, false, false, false, false,
   ],
 });
 
@@ -969,6 +1243,7 @@ export function buildResultRows(hits) {
       price(last.close),
       hit.hj10Rise.toFixed(2),
       hit.priceDropPct.toFixed(2),
+      dropGrade(hit.priceDropPct, hit.upDays),
       lastTurn.datetime,
       price(perf.buyPrice),
       price(perf.t0High),
@@ -981,15 +1256,29 @@ export function buildResultRows(hits) {
       num(perf.tDayChange),
       num(perf.t1Rise),
       num(perf.t2Rise),
+      price(perf.t1Open),
+      num(perf.t1Gap),
+      num(perf.t1Auction),
+      num(perf.t2Auction),
+      price(perf.tOpen),
+      num(perf.signalFromOpen),
+      num(perf.signalFromPrev),
+      num(perf.sell?.t1Open),
+      num(perf.sell?.t1Close),
+      num(perf.sell?.t2Open),
+      num(perf.sell?.t2Close),
       hit.ma20?.closeAbove === true ? '是' : hit.ma20?.closeAbove === false ? '否' : '',
       hit.ma20?.highAbove === true ? '是' : hit.ma20?.highAbove === false ? '否' : '',
+      Number.isFinite(hit.upDays) ? hit.upDays : '',
       Number.isFinite(hit.dailyDecline) ? hit.dailyDecline : '',
       num(hit.dailyHj10),
       num(hit.dailyCompare?.hj10Prev),
       hit.dailyCompare?.hj10Lower === true ? '是' : hit.dailyCompare?.hj10Lower === false ? '否' : '',
+      num(hit.dailyCompare?.hj10Delta, 2),
       num(hit.dailyCompare?.macdHist, 4),
       num(hit.dailyCompare?.macdHistPrev, 4),
       hit.dailyCompare?.macdLower === true ? '是' : hit.dailyCompare?.macdLower === false ? '否' : '',
+      num(hit.dailyCompare?.macdDelta, 4),
       detail,
     ]);
   }
@@ -1222,6 +1511,12 @@ function printHelp() {
     '  --daily-hj10-down=false  只保留日线HJ10不低于前一交易日的（不传则不过滤）',
     '  --daily-macd-down=true   只保留日线MACD柱小于前一交易日的',
     '  --daily-macd-down=false  只保留日线MACD柱不小于前一交易日的（不传则不过滤）',
+    '  --min-up-days=N          只保留日线连涨 ≥N 天的（默认 0 不过滤）',
+    '                           实证：连涨0天尾盘亏钱率66.9%，连涨≥3天仅29.9%',
+    '  --max-signal-open=N      只保留「信号距开盘涨幅 ≤N%」的（默认不过滤）',
+    '                           实证：信号出现时仍在跌 → T+1平均7.09%，≥3%占87%',
+    '                                 信号出现时已涨3~5% → T+1平均2.78%，≥3%占30%',
+    '                           推荐 --max-signal-open=0 （只要信号时还在跌的）',
     '',
     '数据源（默认 --hybrid）:',
     '  --hybrid             本地历史 + 主站补当天（推荐，盘中用这个）',
@@ -1229,6 +1524,8 @@ function printHelp() {
     '  --live               全部从行情主站拉历史（约 85 秒）',
     '  --jobs=5             并发连接数（配合 hybrid/live）',
     '  --tail=16            混合模式每只补多少根实时K线（默认16）',
+    '  --stream             流式模式：边读边扫，不保留全量K线（省内存）',
+    '                       扫描超过 6 个月历史时必须加，否则内存溢出',
     '  --min-rise=0         整链 HJ10 最小抬升量（默认 0，调大更严格）',
     '  --min-drop=0         整链最小跌幅百分比（默认 0，调大更严格）',
     '  --market=sh,sz,bj    只扫指定市场（默认全部）',

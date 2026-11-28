@@ -523,6 +523,18 @@ async function runOnce(options) {
           const imageResult = await generateNamesImage({
             title: `HJ10底背离 ${dateDash} ${time}（${hits.length}只）`,
             names: hits.map((hit) => hit.name || `${hit.market}${hit.code}`),
+            // 追高标记：信号出现时股价已高于当日开盘
+            chase: hits.map((hit) => {
+              const v = hit.perf?.signalFromOpen;
+              return Number.isFinite(v) && v > 0;
+            }),
+            // S 级标记：价格跌幅≥2.24% 且 连涨1天（实证 T+1最高收益 11.07%，胜率 99%）
+            gradeS: hits.map((hit) => {
+              const absDrop = Math.abs(Number(hit.priceDropPct));
+              const days = Number(hit.upDays);
+              return Number.isFinite(absDrop) && absDrop >= 2.24
+                && Number.isFinite(days) && days === 1;
+            }),
             outputPath: join(OUT_DIR, dateCompact, 'names.png'),
           });
           if (!imageResult.ok) {

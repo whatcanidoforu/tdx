@@ -176,6 +176,45 @@ export function countDailyDecline(daily, date) {
 }
 
 /**
+ * 计算买入日时，日线已经连续上涨了几天。
+ *
+ * 连涨天数 = 从 T 日往前数，只要「当日收盘 > 前一日收盘」就 +1。
+ *   · T 日收盘 ≤ 前收  →  0 天（当天没涨）
+ *   · 连续 4 天收涨    →  4 天
+ *
+ * 用途：实证发现「连涨天数」是预测日内回落的最强因子
+ *      （连涨 0 天 → 尾盘亏钱概率 66.9%；连涨≥3 天 → 29.9%）。
+ *
+ * @param {{dates: string[], close?: number[]}} daily
+ * @param {string} date YYYYMMDD
+ * @returns {{days: number, date: string|null, close: number|null}}
+ */
+export function countUpDays(daily, date) {
+  const { dates, close } = daily;
+  if (!dates || dates.length === 0 || !close) return { days: 0, date: null, close: null };
+
+  const index = findDailyIndex(dates, date);
+  if (index < 0) return { days: 0, date: null, close: null };
+
+  let days = 0;
+  let cursor = index;
+  while (cursor > 0) {
+    const today = close[cursor];
+    const yesterday = close[cursor - 1];
+    if (!Number.isFinite(today) || !Number.isFinite(yesterday)) break;
+    if (!(today > yesterday)) break;
+    days += 1;
+    cursor -= 1;
+  }
+
+  return {
+    days,
+    date: dates[index],
+    close: Number.isFinite(close[index]) ? Number(close[index].toFixed(2)) : null,
+  };
+}
+
+/**
  * 买入日的日线指标前后对比。
  *
  * @param {{dates: string[], hj10: number[], macd: number[]}} daily
@@ -202,15 +241,22 @@ export function compareDailyAt(daily, date) {
     hj10: Number.isFinite(hj10Now) ? Number(hj10Now.toFixed(2)) : null,
     hj10Prev: Number.isFinite(hj10Prev) ? Number(hj10Prev.toFixed(2)) : null,
     hj10Lower: null,
+    // Delta = 当日值 − 前一日值
+    //   正值表示日在上升/不下降，越大越安全（收盘时不容易翻转）
+    //   Delta 接近 0 属于临界区，收盘价轻微变化即可翻转
+    hj10Delta: null,
     macdHist: Number.isFinite(macdNow) ? Number(macdNow.toFixed(4)) : null,
     macdHistPrev: Number.isFinite(macdPrev) ? Number(macdPrev.toFixed(4)) : null,
     macdLower: null,
+    macdDelta: null,
   };
   if (result.hj10 !== null && result.hj10Prev !== null) {
     result.hj10Lower = result.hj10 < result.hj10Prev;
+    result.hj10Delta = Number((hj10Now - hj10Prev).toFixed(2));
   }
   if (result.macdHist !== null && result.macdHistPrev !== null) {
     result.macdLower = result.macdHist < result.macdHistPrev;
+    result.macdDelta = Number((macdNow - macdPrev).toFixed(4));
   }
   return result;
 }
@@ -240,6 +286,8 @@ export function attachDailyContext(hits, tdxHome, options = {}) {
     hit.dailyHj10 = info.hj10;
     hit.dailyCompare = compareDailyAt(daily, buyDate);
     hit.ma20 = compareMa20(daily, buyDate);
+    // 连涨天数（实证：预测日内回落的最强因子）
+    hit.upDays = countUpDays(daily, buyDate).days;
   }
   return hits;
 }

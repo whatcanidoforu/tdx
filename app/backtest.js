@@ -82,13 +82,53 @@ export function backtestSignal(bars15, buyIndex) {
   const t1Close = dayT1 ? dayClose(bars15, dayT1) : null;
   const t2Close = dayT2 ? dayClose(bars15, dayT2) : null;
 
+  // 次日/第三日开盘价（集合竞价成交价）——用于「竞价买入」方案对比
+  const t1Open = dayT1 ? dayOpen(bars15, dayT1) : null;
+  const t2Open = dayT2 ? dayOpen(bars15, dayT2) : null;
+
+  // T 日开盘价 —— 用于衡量「信号新鲜度」
+  //   信号出现时股价相对当日开盘已涨多少 = 追高程度
+  const tOpen = dayOpen(bars15, dayT0);
+  const signalFromOpen = (tOpen !== null && tOpen > 0)
+    ? Number((((buyPrice - tOpen) / tOpen) * 100).toFixed(2)) : null;
+
+  // 竞价买入收益：(T+1最高价 - T+1开盘价) / T+1开盘价
+  // 即：次日开盘价买入，当日最高点卖出能赚多少
+  const t1Auction = (t1High !== null && t1Open !== null && t1Open > 0)
+    ? Number((((t1High - t1Open) / t1Open) * 100).toFixed(2)) : null;
+  // T+1 跳空幅度：(T+1开盘 - T日收盘) / T日收盘
+  // 正数 = 高开（竞价买入成本高），负数 = 低开
+  const t1Gap = (t1Open !== null && tClose !== null && tClose > 0)
+    ? Number((((t1Open - tClose) / tClose) * 100).toFixed(2)) : null;
+
   const riseFrom = (high, base) => {
     if (high === null || base === null || !(base > 0)) return null;
     return Number((((high - base) / base) * 100).toFixed(2));
   };
 
+  // ===== 卖出时机对比：各卖点相对买入价的实际收益（%）=====
+  // 这些都是「持仓收益率」，可直接比较
+  const sell = {
+    // T+1 开盘（竞价）卖出
+    t1Open: riseFrom(t1Open, buyPrice),
+    // T+1 最高点卖出（理论上限）
+    t1High: riseFrom(t1High, buyPrice),
+    // T+1 收盘卖出
+    t1Close: riseFrom(t1Close, buyPrice),
+    // T+2 开盘卖出
+    t2Open: riseFrom(t2Open, buyPrice),
+    // T+2 最高点卖出（理论上限）
+    t2High: riseFrom(t2High, buyPrice),
+    // T+2 收盘卖出
+    t2Close: riseFrom(t2Close, buyPrice),
+  };
+
   // T日收盘涨跌幅%（行情软件口径）：(T日收盘 - T-1日收盘) / T-1日收盘 × 100
   const prevClose = dayPrev ? dayClose(bars15, dayPrev) : null;
+
+  // 信号出现时相对前一交易日收盘的涨幅（含隔夜跳空）= 信号的「总位置」
+  const signalFromPrev = (prevClose !== null && prevClose > 0)
+    ? Number((((buyPrice - prevClose) / prevClose) * 100).toFixed(2)) : null;
   const tDayChange = riseFrom(tClose, prevClose);
 
   // T+1 日内涨幅基准 = T日收盘价；T+2 日内涨幅基准 = T+1日收盘价
@@ -115,6 +155,21 @@ export function backtestSignal(bars15, buyIndex) {
     tClose: tClose === null ? null : Number(tClose.toFixed(2)),
     t1Close: t1Close === null ? null : Number(t1Close.toFixed(2)),
     t2Close: t2Close === null ? null : Number(t2Close.toFixed(2)),
+    // 次日/第三日开盘价（竞价买入成本）
+    t1Open: t1Open === null ? null : Number(t1Open.toFixed(2)),
+    t2Open: t2Open === null ? null : Number(t2Open.toFixed(2)),
+    // 竞价买入收益（次日开盘买、当日最高卖）
+    t1Auction,
+    t2Auction: (t2High !== null && t2Open !== null && t2Open > 0)
+      ? Number((((t2High - t2Open) / t2Open) * 100).toFixed(2)) : null,
+    // T+1 跳空（正=高开）
+    t1Gap,
+    // 信号新鲜度：信号出现时当天的涨幅
+    tOpen: tOpen === null ? null : Number(tOpen.toFixed(2)),
+    signalFromOpen,
+    signalFromPrev,
+    // 卖出时机：各卖点相对买入价的收益率（%）
+    sell,
   };
 }
 
@@ -135,6 +190,14 @@ function dayClose(bars, date) {
     if (bar.date === date) close = bar.close;
   }
   return close;
+}
+
+/** 取某日开盘价（该日第一根 K 线的 open，即集合竞价结果）。 */
+function dayOpen(bars, date) {
+  for (const bar of bars) {
+    if (bar.date === date) return bar.open;
+  }
+  return null;
 }
 
 /** 分段边界（1% 一段）。 */

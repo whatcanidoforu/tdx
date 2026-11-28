@@ -72,6 +72,8 @@ export async function findPython() {
  * @param {{
  *   title: string,
  *   names: string[],
+ *   chase?: boolean[],     // 与 names 等长，true 表示追高（红色 + ! 标记）
+ *   gradeS?: boolean[],    // 与 names 等长，true 表示 S 级跌幅（金色 + ★ 标记）
  *   outputPath?: string,
  * }} options
  * @returns {Promise<{ok: boolean, path?: string, error?: string}>}
@@ -93,7 +95,22 @@ export async function generateNamesImage(options) {
 
   const outputPath = options.outputPath ?? join(OUTPUT_DIR, 'names.png');
   const inputPath = join(OUTPUT_DIR, 'names-input.json');
-  writeFileSync(inputPath, JSON.stringify({ title: options.title, names: options.names }, null, 2), 'utf8');
+  // 补齐缺失字段，保证与 names 等长
+  const fill = (arr) => {
+    const out = Array.isArray(arr) ? arr.slice(0, options.names.length) : [];
+    while (out.length < options.names.length) out.push(false);
+    return out;
+  };
+  writeFileSync(
+    inputPath,
+    JSON.stringify({
+      title: options.title,
+      names: options.names,
+      chase: fill(options.chase),
+      grade_s: fill(options.gradeS),
+    }, null, 2),
+    'utf8',
+  );
 
   const result = await new Promise((resolvePromise) => {
     let finished = false;

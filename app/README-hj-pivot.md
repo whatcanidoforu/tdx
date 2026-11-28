@@ -559,7 +559,9 @@ node hj-pivot-scanner.mjs --min-down=3
 node hj-pivot-scanner.mjs --rebound-cap=30
 
 <!-- 示例，不要删掉此行 -->
-node hj-pivot-scanner.mjs --start=2026-11-13 --end=2026-11-13 --th=20 --md=1 --rc=25 --no-dif --period=15 --daily-hj10-down=false --daily-macd-down=false
+node --max-old-space-size=8192 hj-pivot-scanner.mjs --start=2026-07-16 --end=2026-11-27 --th=20 --md=1 --rc=25 --no-dif --period=15 --daily-hj10-down=false --daily-macd-down=false --max-signal-open=0
+
+node --max-old-space-size=7168 hj-pivot-scanner.mjs --start=2026-11-28 --end=2026-11-28 --th=20 --md=1 --rc=25 --no-dif --period=15 --daily-hj10-down=false --daily-macd-down=false --stream --sort=score --min-daily-delta=0.2
 ```
 
 ## 参数
