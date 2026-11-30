@@ -151,16 +151,30 @@ export function renderMarkdown(hits, meta) {
 
   const summary = [`当天共 **${total}** 只买点`];
   if (gradeCount.S > 0) summary.push(`**S级 ${gradeCount.S}**`);
-  if (evalCount.safe > 0) summary.push(`稳健 ${evalCount.safe}`);
-  if (evalCount.risk > 0) summary.push(`⚠️临界 ${evalCount.risk}`);
-  if (chaseCount > 0) summary.push(`追高 ${chaseCount}`);
+
+  // 多周期状态分布：日线双降（好）/ 日线升减（差）
+  const stateCount = { good: 0, bad: 0, mid: 0, na: 0 };
+  for (const hit of hits) {
+    const ms = hit.multiState;
+    if (!ms) { stateCount.na += 1; continue; }
+    const dh = ms.hj10?.Day;
+    const dm = ms.macd?.Day;
+    if (dh === '下降减速' && dm === '下降减速') stateCount.good += 1;
+    else if (dh === '上升减速' || dm === '上升减速') stateCount.bad += 1;
+    else stateCount.mid += 1;
+  }
+  if (stateCount.good > 0) summary.push(`日线双降 ${stateCount.good}`);
+  if (stateCount.bad > 0) summary.push(`⚠日线升减 ${stateCount.bad}`);
+
   lines.push(`> ${summary.join('｜')}`);
   lines.push('');
-  if (gradeCount.S > 0) {
-    lines.push('> **评级**：S = 价格跌幅≥2.24% **且** 连涨1天，实证 T+1最高收益 11.07%（胜率 99%）');
-  }
-  lines.push('> **日线Δ评价**：`HJ10Δ` / `MACDΔ` = 日线指标当日减前一日');
-  lines.push('> 　稳健（Δ>1，收盘翻转率 0%）｜一般（Δ 0.2~1，<5%）｜临界（Δ<0.2，约 20%）');
+  // 图例：说明三行的字段含义
+  lines.push('> 每只 3 行：');
+  lines.push('> 1) 代码 名称 评级连涨 反转');
+  lines.push('> 2) 时间 买入价 跌幅(相对昨收)');
+  lines.push('> 3) 日/30分的 HJ10态/MACD态');
+  lines.push('> 评级 S = 跌幅≥2.24% 且 连涨1天');
+  lines.push('> 升加=涨且加速 升减=涨但减慢 降减=跌但减慢 降加=跌且加速');
   lines.push('');
 
   if (hits.length === 0) {
@@ -187,15 +201,16 @@ export function renderMarkdown(hits, meta) {
 /**
  * 日线 Delta 安全评价
  *
- * Delta = 日线指标当日值 − 前一日值
- *   HJ10Δ  = 日线HJ10(T) − 日线HJ10(T-1)
- *   MACDΔ  = 日线MACD柱(T) − 日线MACD柱(T-1)
+ * HJ10 和 MACD 量级差约 10 倍，必须用不同阈值：
+ *   HJ10Δ  : 典型 ±4，最大 10.91
+ *   MACDΔ  : 典型 ±0.13，最大 9.82
  *
- * 实测（14:45 扫描时）：
- *   Delta > 1        → 收盘翻转率 0.0%
- *   Delta 0.5~1      → 0.5%
- *   Delta 0.2~0.5    → 3.9%
- *   Delta 0~0.2      → 19.8%（临界，风险高）
+ * 分档依据（60 只股票 28997 个交易日，14:45 时点实测）：
+ *   HJ10Δ ≥ 0.5   → 单独翻转率 0.09%
+ *   MACDΔ ≥ 0.01  → 单独翻转率 0.45%
+ *   两者同时达标 → 联合翻转率 0.32%，保留 78.5% 的信号
+ *
+ * 「翻转」= 盘中满足日线条件，收盘后不满足（信号消失）
  *
  * @param {object} hit
  * @returns {{level: 'safe'|'warn'|'risk'|'na', text: string}}
@@ -205,15 +220,20 @@ function dailyDeltaEval(hit) {
   if (!dc) return { level: 'na', text: '' };
   const hj = dc.hj10Delta;
   const md = dc.macdDelta;
-  if (!Number.isFinite(hj) && !Number.isFinite(md)) return { level: 'na', text: '' };
-  const minD = Math.min(
-    Number.isFinite(hj) ? hj : Infinity,
-    Number.isFinite(md) ? md : Infinity,
-  );
-  if (!Number.isFinite(minD)) return { level: 'na', text: '' };
-  if (minD > 1) return { level: 'safe', text: '稳健' };
-  if (minD >= 0.2) return { level: 'warn', text: '一般' };
-  return { level: 'risk', text: '临界' };
+  const hjOk = Number.isFinite(hj);
+  const mdOk = Number.isFinite(md);
+  if (!hjOk && !mdOk) return { level: 'na', text: '' };
+
+  const hjSafe = hjOk && hj >= 0.5;
+  const mdSafe = mdOk && md >= 0.01;
+  const hjRisk = hjOk && hj < 0.2;
+  const mdRisk = mdOk && md < 0.005;
+
+  if (hjSafe && mdSafe) return { level: 'safe', text: '稳健' };
+  if (hjRisk && mdRisk) return { level: 'risk', text: '临界' };
+  if (hjSafe || mdSafe) return { level: 'warn', text: '一般' };
+  if (hjRisk || mdRisk) return { level: 'risk', text: '临界' };
+  return { level: 'warn', text: '一般' };
 }
 
 /** 追高统计：信号出现时股价已高于当日开盘 */
@@ -241,38 +261,97 @@ function isChasing(hit) {
  *   评价    = 综合 Delta 的安全评级
  *             稳健（Δ>1，翻转率 0%）/ 一般（Δ 0.2~1，翻转率 <5%）/ 临界（Δ<0.2，翻转率 20%）
  */
+/**
+ * 单只买点渲染成两行（钉钉会自动换行，所以主动分行保证整齐）。
+ *
+ * 第一行：代码 | 名称 | 跌幅评级 | 连涨天 | 反转评价 |
+ * 第二行：买入时间 | 买入价 | 目前跌幅(相对昨收) |
+ * 第三行：多周期状态
+ *
+ * 字段含义：
+ *   代码     = sh600000 完整代码
+ *   名称     = 股票名称
+ *   跌幅评级 = S/A/B，S = 价格跌幅≥2.24% 且 连涨1天
+ *   连涨天   = 连涨天数（0 也显示，代表没连涨）
+ *   反转评价 = 稳健 / 一般 / 临界
+ *   买入时间 = 信号出现时刻 HH:MM
+ *   买入价   = 信号拐点那根 15 分钟 K 线的收盘价
+ *   目前跌幅 = 信号距昨收% = (买入价 − T-1日收盘价) / T-1日收盘价 × 100
+ *              负数 = 当前价低于昨收（在跌），正数 = 高于昨收
+ *   状态     = H=HJ10 M=MACD柱，日/30 两个周期
+ *              升加=上升加速 升减=上升减速 降减=下降减速 降加=下降加速
+ */
 function formatHitLine(hit) {
-  const buyTime = hit.buyDatetime ?? hit.chain?.[hit.chain.length - 1]?.turn?.datetime ?? '';
+  const buyTime = hit.buyDatetime ?? '';
   const clock = buyTime.includes(' ') ? buyTime.split(' ')[1] : buyTime;
   const scale = hit.scale ?? 1;
   const price = Number.isFinite(hit.perf?.buyPrice) ? (hit.perf.buyPrice * scale).toFixed(2) : '-';
   const name = hit.name || '';
+  const fullCode = `${hit.market}${hit.code}`;
 
-  // 维度 1：价格跌幅%
-  const drop = Number.isFinite(hit.priceDropPct) ? `${hit.priceDropPct.toFixed(2)}%` : '-';
-  // 维度 2：连涨天数
-  const upDays = Number.isFinite(hit.upDays) ? `${hit.upDays}天` : '-';
-  // 辅助：信号距开盘
-  const fromOpen = hit.perf?.signalFromOpen;
-  const openText = Number.isFinite(fromOpen)
-    ? `｜距开盘 ${fromOpen > 0 ? '+' : ''}${fromOpen.toFixed(2)}%`
-    : '';
-  // 日线 Delta
-  const hj = hit.dailyCompare?.hj10Delta;
-  const md = hit.dailyCompare?.macdDelta;
-  const deltaParts = [];
-  if (Number.isFinite(hj)) deltaParts.push(`HJ10Δ ${hj > 0 ? '+' : ''}${hj.toFixed(2)}`);
-  if (Number.isFinite(md)) deltaParts.push(`MACDΔ ${md > 0 ? '+' : ''}${md.toFixed(3)}`);
-  const deltaText = deltaParts.length ? `｜${deltaParts.join(' / ')}` : '';
-  // 安全评价
-  const evalResult = dailyDeltaEval(hit);
-  const evalText = evalResult.text ? `｜**${evalResult.text}**` : '';
+  // 跌幅评级
+  const grade = hit.gradeFromCsv || dropGradeOf(hit);
+  // 连涨天数：0 是有效值
+  const upDays = Number.isFinite(hit.upDays) ? String(hit.upDays) : '-';
+  // 反转评价
+  const evalText = dailyDeltaEval(hit).text || '-';
 
-  const warn = isChasing(hit) ? '⚠️ ' : '';
-  const grade = dropGradeOf(hit);
-  const gradeText = grade === 'S' ? '**【S】** ' : '';
+  // 目前跌幅（相对昨收）
+  const fromPrev = hit.perf?.signalFromPrev;
+  const curDrop = Number.isFinite(fromPrev)
+    ? `${fromPrev > 0 ? '+' : ''}${fromPrev.toFixed(2)}%`
+    : '-';
 
-  return `- ${warn}${gradeText}\`${hit.market}${hit.code}\` ${name}｜${clock}｜买入 ${price}｜跌幅 ${drop}｜连涨 ${upDays}${openText}${deltaText}${evalText}`;
+  // 多周期状态简写（四象限 → 两字缩写）
+  //   上升加速→升加  上升减速→升减  下降加速→降加  下降减速→降减
+  const abbr = (s) => {
+    if (!s) return '-';
+    if (s === '上升加速') return '升加';
+    if (s === '上升减速') return '升减';
+    if (s === '下降加速') return '降加';
+    if (s === '下降减速') return '降减';
+    return '平';
+  };
+  const ms = hit.multiState;
+
+  // 拆成 3 行，每行控制在钉钉手机端可显示宽度内（约 28 个字符）
+  //
+  // ⚠️ 钉钉 markdown 换行的坑（逐一实测）：
+  //    · 单个 \n                → 被吞掉，两行合并
+  //    · 行尾两个空格 + \n      → 不稳定（部分客户端仍合并）
+  //    · \n\n（空行）           → 断开列表项，间距过大
+  //    · <br>                   → ✅ 稳定生效，钉钉 markdown 支持 HTML 换行
+  //
+  // 布局（每只股票占 3 行）：
+  //   第1行：代码 名称 **S**连1 **稳健**
+  //   第2行：时间 买入价 跌幅
+  //   第3行：日HJ10态/MACD态 30分HJ10态/MACD态
+  //
+  // 加粗规则（用户指定）：
+  //   · 跌幅评级 S → **S**（A/B 不加粗，避免满屏粗体）
+  //   · 反转评价 稳健 → **稳健**
+  //   · 状态中的「降减」→ **降减**（实测最优状态，三年稳定 +1.6%~+2.1%）
+  //
+  // ⚠️ 加粗会占用字符宽度（** 算 2 字符），所以每加一处必须相应省字。
+
+  // 状态缩写：降减要加粗，所以单独处理
+  const stateCell = (s) => {
+    const a = abbr(s);
+    return a === '降减' ? '**降减**' : a;
+  };
+
+  const dayPair = `${stateCell(ms?.hj10?.Day)}/${stateCell(ms?.macd?.Day)}`;
+  const h30Pair = `${stateCell(ms?.hj10?.['30'])}/${stateCell(ms?.macd?.['30'])}`;
+
+  // 评级：S 加粗
+  const gradeText = grade === 'S' ? '**S**' : grade;
+  // 反转评价：稳健加粗
+  const evalBold = evalText === '稳健' ? '**稳健**' : evalText;
+
+  const line1 = `**${fullCode}** ${name || '-'} ${gradeText}连${upDays} ${evalBold}`;
+  const line2 = `　${clock} 买${price} ${curDrop}`;
+  const line3 = `　日${dayPair} 30${h30Pair}`;
+  return `- ${line1}<br>${line2}<br>${line3}`;
 }
 
 /**

@@ -46,8 +46,29 @@ export async function loadNameMap(options) {
     try {
       const raw = JSON.parse(readFileSync(options.cacheFile, 'utf8'));
       if (raw.date === today && Array.isArray(raw.entries) && raw.entries.length > 0) {
+        const cached = new Map(raw.entries);
+        // 缓存里若缺北交所，用本地 tnf 补齐（历史上主站 bj 列表常超时）
+        const hasBj = [...cached.keys()].some((key) => key.startsWith('bj'));
+        if (!hasBj && options.tdxHome) {
+          const local = loadNameMapFromLocal(options.tdxHome, log);
+          let added = 0;
+          for (const [key, name] of local) {
+            if (!cached.has(key)) { cached.set(key, name); added += 1; }
+          }
+          if (added > 0) {
+            log(`  名称表：命中当日缓存（${raw.entries.length} 条）+ 本地补齐 ${added} 条`);
+            try {
+              writeFileSync(
+                options.cacheFile,
+                JSON.stringify({ date: today, entries: [...cached.entries()] }),
+                'utf8',
+              );
+            } catch { /* 忽略 */ }
+            return cached;
+          }
+        }
         log(`  名称表：命中当日缓存（${raw.entries.length} 条）`);
-        return new Map(raw.entries);
+        return cached;
       }
     } catch {
       // 缓存损坏则忽略
@@ -58,6 +79,14 @@ export async function loadNameMap(options) {
     const items = await options.fetchFromServer();
     const map = toNameMap(items);
     if (map.size > 0) {
+      // 主站可能缺某个市场（实测北交所列表常超时），用本地 tnf 补齐
+      let localFilled = 0;
+      if (options.tdxHome) {
+        const local = loadNameMapFromLocal(options.tdxHome, () => {});
+        for (const [key, name] of local) {
+          if (!map.has(key)) { map.set(key, name); localFilled += 1; }
+        }
+      }
       try {
         mkdirSync(dirname(options.cacheFile), { recursive: true });
         writeFileSync(
@@ -68,7 +97,8 @@ export async function loadNameMap(options) {
       } catch {
         // 缓存写失败不影响主流程
       }
-      log(`  名称表：从行情主站刷新 ${map.size} 条`);
+      log(`  名称表：从行情主站刷新 ${map.size - localFilled} 条`
+        + `${localFilled > 0 ? `，本地补齐 ${localFilled} 条` : ''}`);
       return map;
     }
   } catch (error) {
@@ -84,7 +114,20 @@ export async function loadNameMap(options) {
 }
 
 /**
- * 本地兜底：解析 `T0002\hq_cache\shs.tnf` / `szs.tnf`（314 字节/条，异或加密）。
+ * 本地兜底：解析 `T0002\hq_cache\*.tnf` 证券列表。
+ *
+ * 两种格式（实测）：
+ *   shs.tnf / szs.tnf —— 旧格式，代码与名称均为明文，记录 360 字节
+ *   bjs.tnf          —— 同上格式（2026-11 实测），共 395 条（含北交所股票与指数）
+ *
+ * .tnf 布局：
+ *   0 ~ 32    文件头（服务器 IP 字符串 + 填充）
+ *   32 ~ 50   额外头 18 字节
+ *   50 开始   记录数组，每条 360 字节
+ *   记录内 +0   = 代码（6 字节 ASCII 明文）
+ *   记录内 +31  = 名称（16 字节 GBK 编码）
+ *
+ * 例：bjs.tnf 中 920699 → "海达尔"，899050 → "北证50"
  *
  * @param {string} tdxHome
  * @param {(line: string) => void} log
@@ -97,28 +140,30 @@ export function loadNameMapFromLocal(tdxHome, log = () => {}) {
     ['szs.tnf', 'sz'],
     ['bjs.tnf', 'bj'],
   ];
+  const FIRST_RECORD = 50;
+  const RECORD = 360;
+  const NAME_OFF = 31;
+  const NAME_LEN = 16;
+  const gbk = new TextDecoder('gbk');
+
   for (const [fileName, market] of files) {
     const file = join(cacheDir, fileName);
     if (!existsSync(file)) continue;
     try {
       const buffer = readFileSync(file);
-      const mask = buffer.subarray(0, 32);
-      // 解密密钥 = 头部 32 字节（.tnf 的固定算法）
-      const recordSize = 314;
-      let offset = 32;
+      const total = Math.floor((buffer.length - FIRST_RECORD) / RECORD);
       let count = 0;
-      while (offset + recordSize <= buffer.length) {
-        const record = Buffer.alloc(recordSize);
-        for (let index = 0; index < recordSize; index += 1) {
-          record[index] = buffer[offset + index] ^ mask[index % 32];
-        }
-        const code = record.toString('latin1', 0, 6).replace(/\0+$/, '');
-        const name = new TextDecoder('gbk').decode(record.subarray(23, 31)).replace(/\0+$/, '').trim();
-        if (/^\d{6}$/.test(code) && name) {
-          map.set(`${market}${code}`, name);
-          count += 1;
-        }
-        offset += recordSize;
+      for (let i = 0; i < total; i += 1) {
+        const base = FIRST_RECORD + i * RECORD;
+        const code = buffer.toString('latin1', base, base + 6).replace(/\0+$/, '');
+        if (!/^\d{6}$/.test(code)) continue;
+        const name = gbk
+          .decode(buffer.subarray(base + NAME_OFF, base + NAME_OFF + NAME_LEN))
+          .replace(/\0+/g, '')
+          .trim();
+        if (!name) continue;
+        map.set(`${market}${code}`, name);
+        count += 1;
       }
       log(`  名称表：本地 ${fileName} 解析 ${count} 条`);
     } catch (error) {

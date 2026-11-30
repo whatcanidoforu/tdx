@@ -561,7 +561,15 @@ node hj-pivot-scanner.mjs --rebound-cap=30
 <!-- 示例，不要删掉此行 -->
 node --max-old-space-size=8192 hj-pivot-scanner.mjs --start=2026-07-16 --end=2026-11-27 --th=20 --md=1 --rc=25 --no-dif --period=15 --daily-hj10-down=false --daily-macd-down=false --max-signal-open=0
 
-node --max-old-space-size=7168 hj-pivot-scanner.mjs --start=2026-11-28 --end=2026-11-28 --th=20 --md=1 --rc=25 --no-dif --period=15 --daily-hj10-down=false --daily-macd-down=false --stream --sort=score --min-daily-delta=0.2
+node --max-old-space-size=7168 hj-pivot-scanner.mjs --start=2026-01-01 --end=2026-11-28 --th=20 --md=1 --rc=25 --no-dif --period=15 --daily-hj10-down=false --daily-macd-down=false --stream --sort=score --min-hj10-delta=0.5 --min-macd-delta=0.01
+
+
+方案 A：稳健型（推荐）—— S1
+node --max-old-space-size=8192 hj-pivot-scanner.mjs --start=2026-01-01 --end=2026-11-28 --th=20 --md=1 --rc=25 --no-dif --period=15 --daily-hj10-down=false --daily-macd-down=false --stream --sort=score --avoid-negative-state
+
+方案 B：激进型 —— S4（S级+剔除负面）
+方案 A 然后只看跌幅评级为 S 的（表格第 15 列）
+
 ```
 
 ## 参数

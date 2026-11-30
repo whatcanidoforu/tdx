@@ -49,6 +49,19 @@ export const DEFAULT_TIMES = Object.freeze([
  *
  * 特别注意最后两个日线条件：不加它们会从 5 只变成 234 只。
  * false 表示「筛选日线 HJ10 不下降 / MACD 柱不缩小」，不是「不过滤」。
+ *
+ * --stream（必需）：
+ *   5 分钟数据深挖到 25 个月后（单只约 24000 根），非流式模式会把全量 K 线
+ *   同时留在内存里，需要约 20 GB，7 GB 堆直接 OOM。
+ *   流式模式边读边扫、用完即弃，实测 7 GB 堆稳定跑通。
+ *
+ * --sort=score：
+ *   按综合评级排序（S 级跌幅≥2.24% 且 连涨1天在最前），
+ *   钉钉和 xlsx 打开即可看到重点标的。
+ *
+ * 故意不加 --min-daily-delta：
+ *   该阈值为规避「盘中信号收盘消失」而设，但实测会过滤掉 77%~90% 的信号
+ *   （早盘尤其严重）。盘中监控需要尽量多的信号，故不启用。
  */
 const SCAN_ARGS = Object.freeze([
   '--th=20',
@@ -58,6 +71,8 @@ const SCAN_ARGS = Object.freeze([
   '--period=15',
   '--daily-hj10-down=false',
   '--daily-macd-down=false',
+  '--stream',
+  '--sort=score',
 ]);
 
 /* ------------------------------------------------------------ 工具 */
@@ -318,7 +333,14 @@ function parseHitsFromLog(stdout) {
   return hits;
 }
 
-/** 从 CSV 里解析全部命中（比解析表格更稳）。 */
+/**
+ * 从 CSV 里解析全部命中。
+ *
+ * 必须把推送要用的字段全部带上，否则 renderMarkdown 拿不到数据：
+ *   基础：代码 / 名称 / 买入时间 / 买入价 / 价格跌幅% / 连涨天数 / 跌幅评级
+ *   日线：HJ10Δ / MACDΔ（反转评价由推送侧用这两个值算）
+ *   多周期：30/60/120分 与 日线的 HJ10态、MACD态
+ */
 function parseHitsFromCsv(outDir) {
   const csvs = readdirNames(outDir).filter((name) => name.endsWith('.csv') && !name.includes('统计'));
   if (csvs.length === 0) return [];
@@ -332,11 +354,39 @@ function parseHitsFromCsv(outDir) {
   if (lines.length < 2) return [];
   const header = parseCsvLine(lines[0]);
   const idx = (name) => header.indexOf(name);
+
   const iCode = idx('代码');
   const iName = idx('名称');
   const iBuy = idx('买入时间');
   const iPrice = idx('买入价');
   const iDrop = idx('价格跌幅%');
+  const iUpDays = idx('连涨天数');
+  const iGrade = idx('跌幅评级');
+  const iHjDelta = idx('日线HJ10_T减T1');
+  const iMacdDelta = idx('日线MACD_T减T1');
+  const iSignalOpen = idx('信号距开盘%');
+  const iSignalPrev = idx('信号距昨收%');
+  // 多周期状态列
+  const stateCols = {
+    '30H': idx('30分HJ10态'),
+    '30M': idx('30分MACD态'),
+    '60H': idx('60分HJ10态'),
+    '60M': idx('60分MACD态'),
+    '120H': idx('120分HJ10态'),
+    '120M': idx('120分MACD态'),
+    DayH: idx('日线HJ10态'),
+    DayM: idx('日线MACD态'),
+  };
+
+  // 解析数值：空串 → null
+  const num = (cells, i) => {
+    if (i < 0) return null;
+    const v = cells[i];
+    if (v === undefined || v === '') return null;
+    const x = Number(v);
+    return Number.isFinite(x) ? x : null;
+  };
+
   const hits = [];
   for (let i = 1; i < lines.length; i += 1) {
     const cells = parseCsvLine(lines[i]);
@@ -347,8 +397,34 @@ function parseHitsFromCsv(outDir) {
       code: code.slice(2),
       name: cells[iName] ?? '',
       buyDatetime: cells[iBuy] ?? '',
-      priceDropPct: Number(cells[iDrop]),
-      perf: { buyPrice: Number(cells[iPrice]) },
+      priceDropPct: num(cells, iDrop),
+      // 连涨天数：0 也要保留（0 是有效值，代表没连涨）
+      upDays: num(cells, iUpDays),
+      gradeFromCsv: iGrade >= 0 ? (cells[iGrade] ?? '') : '',
+      perf: {
+        buyPrice: num(cells, iPrice),
+        signalFromOpen: num(cells, iSignalOpen),
+        // 目前跌幅 = (买入价 − T-1日收盘价) / T-1日收盘价 × 100
+        signalFromPrev: num(cells, iSignalPrev),
+      },
+      dailyCompare: {
+        hj10Delta: num(cells, iHjDelta),
+        macdDelta: num(cells, iMacdDelta),
+      },
+      multiState: {
+        hj10: {
+          '30': stateCols['30H'] >= 0 ? (cells[stateCols['30H']] || null) : null,
+          '60': stateCols['60H'] >= 0 ? (cells[stateCols['60H']] || null) : null,
+          '120': stateCols['120H'] >= 0 ? (cells[stateCols['120H']] || null) : null,
+          Day: stateCols.DayH >= 0 ? (cells[stateCols.DayH] || null) : null,
+        },
+        macd: {
+          '30': stateCols['30M'] >= 0 ? (cells[stateCols['30M']] || null) : null,
+          '60': stateCols['60M'] >= 0 ? (cells[stateCols['60M']] || null) : null,
+          '120': stateCols['120M'] >= 0 ? (cells[stateCols['120M']] || null) : null,
+          Day: stateCols.DayM >= 0 ? (cells[stateCols.DayM] || null) : null,
+        },
+      },
       scale: 1,
       chain: [],
     });

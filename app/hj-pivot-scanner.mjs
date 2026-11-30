@@ -38,6 +38,7 @@ import { readdirSync } from 'node:fs';
 import { resolvePeriod, periodNames } from './period.js';
 import { classifySecurity, SECURITY_KIND, priceScale, kindLabel } from './security-type.js';
 import { attachDailyContext } from './daily-context.js';
+import { attachMultiPeriodState, isNegativeState, formatMultiState, STATE } from './multi-period-state.js';
 import { buildXlsx } from './xlsx-writer.js';
 import { detectDivergence } from './hj-pivot-scan.js';
 import { backtestSignal, summarize } from './backtest.js';
@@ -83,7 +84,8 @@ const OPTION_ALIASES = new Map([
   ['minrise', 'minTotalRise'], ['min-rise', 'minTotalRise'], ['rise', 'minTotalRise'],
   ['mindrop', 'minDropPct'], ['min-drop', 'minDropPct'], ['drop', 'minDropPct'],
   ['min-up-days', 'minUpDays'], ['up-days', 'minUpDays'], ['updays', 'minUpDays'],
-  ['min-daily-delta', 'minDailyDelta'], ['daily-delta', 'minDailyDelta'],
+  ['min-hj10-delta', 'minHj10Delta'], ['hj10-delta', 'minHj10Delta'],
+  ['min-macd-delta', 'minMacdDelta'], ['macd-delta', 'minMacdDelta'],
   ['max-signal-open', 'maxSignalOpen'], ['signal-open', 'maxSignalOpen'],
   ['start', 'startDate'],
   ['end', 'endDate'],
@@ -111,6 +113,11 @@ const FLAG_ALIASES = new Map([
   ['include-etf', 'includeETF'], ['etf', 'includeETF'],
   ['strict-gap', 'strictGap'],
   ['stream', 'stream'], ['low-mem', 'stream'], ['流式', 'stream'],
+  ['avoid-negative-state', 'avoidNegativeState'], ['avoid-bad-state', 'avoidNegativeState'],
+  ['require-day-both-down', 'requireDayBothDown'], ['day-both-down', 'requireDayBothDown'],
+  ['require-60hj10-down', 'require60Hj10Down'], ['60hj10-down', 'require60Hj10Down'],
+  ['require-30macd-down', 'require30MacdDown'], ['30macd-down', 'require30MacdDown'],
+  ['no-multi-period', 'noMultiPeriod'],
   ['daily-hj10-down', 'dailyHj10Down'],
   ['daily-macd-down', 'dailyMacdDown'],
   ['hybrid', 'hybrid'],
@@ -142,16 +149,33 @@ export function parseArgs(argv) {
     stream: false,
     // 排序方式：'time'（默认，买入时间倒序）| 'drop'（跌幅降序）| 'score'（评级优先）
     sortBy: 'time',
+    // 多周期状态：默认开启（attachMultiPeriodState）
+    multiPeriod: true,
+    // 剔除负面状态（日线 HJ10/MACD「上升减速」）
+    //   实证：剔除后亏损率降 37~48%，收益 +1.27%，三年全部改善
+    avoidNegativeState: false,
+    // 以下三个是「正向筛选」，默认全关（避免信号过少）
+    //   实证（25个月 3765 条信号，三年全部同向为正）：
+    //   日线双降              保留47%  收益 6.19%→8.21%  C亏损 23.5%→10.9%
+    //   日线双降 + 60分HJ10降减  保留31%  收益 →8.77%  C亏损 →10.5%  三年最小提升+1.76%
+    //   日线双降 + 30分MACD降减  保留14%  收益 →10.01% C亏损 →5.8%
+    requireDayBothDown: false,   // 要求 日线HJ10 = 下降减速 且 日线MACD = 下降减速
+    require60Hj10Down: false,    // 另要求 60分HJ10 = 下降减速
+    require30MacdDown: false,    // 另要求 30分MACD = 下降减速
     // 日线条件取值：null=不筛选（不传参数），true/false=按该条件筛选
     dailyHj10Down: null,
     dailyMacdDown: null,
     minTotalRise: 0,
     minDropPct: 0,
     minUpDays: 0,
-    // 日线 Delta 安全阈值：要求 HJ10 Delta 和 MACD Delta 都 >= 该值
+    // 日线 Delta 安全阈值（两个指标分别设，因为量级差约 40 倍）
     //   用于规避「盘中信号收盘消失」——Delta 接近 0 时条件容易翻转
+    //   HJ10Δ 典型 ±4，MACDΔ 典型 ±0.13
     //   null = 不过滤
-    minDailyDelta: null,
+    //   推荐：--min-hj10-delta=0.5  --min-macd-delta=0.01
+    //   （实测：单独翻转率 0.09% / 0.45%，联合 0.32%，保留 78.5% 信号）
+    minHj10Delta: null,
+    minMacdDelta: null,
     // 信号新鲜度过滤：信号出现时相对当日开盘涨幅的上限（null = 不过滤）
     maxSignalOpen: null,
     startDate: null,
@@ -176,7 +200,8 @@ export function parseArgs(argv) {
       case 'minTotalRise': options.minTotalRise = Number(value); break;
       case 'minDropPct': options.minDropPct = Number(value); break;
       case 'minUpDays': options.minUpDays = Number(value); break;
-      case 'minDailyDelta': options.minDailyDelta = Number(value); break;
+      case 'minHj10Delta': options.minHj10Delta = Number(value); break;
+      case 'minMacdDelta': options.minMacdDelta = Number(value); break;
       case 'maxSignalOpen': options.maxSignalOpen = Number(value); break;
       case 'startDate': options.startDate = normalizeDate(value); break;
       case 'endDate': options.endDate = normalizeDate(value); break;
@@ -238,6 +263,11 @@ export function parseArgs(argv) {
       else if (flag === 'includeETF') options.includeETF = enabled;
       else if (flag === 'strictGap') options.strictGap = enabled;
       else if (flag === 'stream') options.stream = enabled;
+      else if (flag === 'avoidNegativeState') options.avoidNegativeState = enabled;
+      else if (flag === 'requireDayBothDown') options.requireDayBothDown = enabled;
+      else if (flag === 'require60Hj10Down') options.require60Hj10Down = enabled;
+      else if (flag === 'require30MacdDown') options.require30MacdDown = enabled;
+      else if (flag === 'noMultiPeriod') options.multiPeriod = !enabled;
       else if (flag === 'dailyHj10Down') options.dailyHj10Down = enabled;
       else if (flag === 'dailyMacdDown') options.dailyMacdDown = enabled;
       // 以下三个是「唯一数据源」型开关：=false 表示关掉该项
@@ -325,6 +355,61 @@ export function dropGrade(dropPct, upDays) {
   return 'B';
 }
 
+/**
+ * 日线 Delta 安全评价 —— 衡量「盘中看到的日线状态，收盘后是否还成立」
+ *
+ * ============================================================
+ * ⚠️ 重要局限（必须知道）
+ * ============================================================
+ * 盘中扫描时，日线指标的 T 日值用「最新价」代入，收盘后会变。
+ * 24~29 万交易日实测的双向偏差：
+ *
+ *   · 盘中判「达标」→ 收盘不达标（消失）：14.4%（14:45 时点）
+ *   · 收盘「达标」→ 盘中判不达标（无中生有）：17.6%
+ *
+ * 也就是说，这个评价在盘中并不稳定。而且提高阈值没用——
+ * 指标存在均值回归，盘中 Delta 越大，收盘下滑越多，翻转率反而上升。
+ *
+ * 实测各规则的「双向稳定分」：
+ *   当前规则（HJ10Δ≥0.5 且 MACDΔ≥0.01）  稳定分 84.0
+ *   改用 HJ10 绝对值（>20）               稳定分 99.6（但对收益无预测力 r=-0.056）
+ *   双条件区间约束                         稳定分 65.6（更差）
+ *
+ * 结论：这个评价**仅适合盘后参考**（15:00 后扫描时偏差为 0%）。
+ *      盘中扫描时请当作「粗略参考」，不要作为硬性过滤依据。
+ *
+ * ============================================================
+ * 分档阈值（HJ10 与 MACD 量级差约 40 倍，必须分别设）
+ * ============================================================
+ *   HJ10Δ 典型 ±4，MACDΔ 典型 ±0.13
+ *   HJ10Δ ≥ 0.5   → 收盘后仍达标的概率 91.2%（盘后口径）
+ *   MACDΔ ≥ 0.01  → 收盘后仍达标的概率 86.0%（盘后口径）
+ *
+ * @param {object} dailyCompare compareDailyAt() 的返回值
+ * @returns {{level: 'safe'|'warn'|'risk'|'na', text: string}}
+ */
+export function dailyDeltaEval(dailyCompare) {
+  if (!dailyCompare) return { level: 'na', text: '-' };
+  const hj = dailyCompare.hj10Delta;
+  const md = dailyCompare.macdDelta;
+  const hjOk = Number.isFinite(hj);
+  const mdOk = Number.isFinite(md);
+  if (!hjOk && !mdOk) return { level: 'na', text: '-' };
+
+  // 各自独立判断是否达到安全线
+  const hjSafe = hjOk && hj >= 0.5;
+  const mdSafe = mdOk && md >= 0.01;
+  const hjRisk = hjOk && hj < 0.2;
+  const mdRisk = mdOk && md < 0.005;
+
+  if (hjSafe && mdSafe) return { level: 'safe', text: '稳健' };
+  if (hjRisk && mdRisk) return { level: 'risk', text: '临界' };
+  // 只有一边达标，或都没达到安全线但也没到临界 → 一般
+  if (hjSafe || mdSafe) return { level: 'warn', text: '一般' };
+  if (hjRisk || mdRisk) return { level: 'risk', text: '临界' };
+  return { level: 'warn', text: '一般' };
+}
+
 /** 评级转分数（用于综合排序）。 */
 function gradeOf(hit) {
   const g = dropGrade(hit.priceDropPct, hit.upDays);
@@ -342,9 +427,9 @@ export function renderTable(hits, verbose = false) {
   lines.push(
     `${pad('#', 4)}${pad('代码', 10)}${pad('名称', 12)}`
     + `${pad('级别', 6)}${pad('低点数', 8)}${padR('HJ10', 18)}${padR('跌幅', 9)}${padR('买入价', 10)}${padR('距开盘', 10)}${padR('日线连跌', 10)}`
-    + `${padR('连涨', 6)}${padR('日HJ10降', 10)}${padR('日MACD降', 10)}  ${pad('买入时间', 18)}`,
+    + `${padR('连涨', 6)}${padR('日HJ10降', 10)}${padR('日MACD降', 10)}${padR('反转', 6)}  ${pad('买入时间', 18)}`,
   );
-  lines.push('-'.repeat(158));
+  lines.push('-'.repeat(164));
   hits.forEach((hit, index) => {
     const first = hit.chain[0].low;
     const last = hit.chain[hit.chain.length - 1].low;
@@ -374,7 +459,8 @@ export function renderTable(hits, verbose = false) {
       + `${padR(dailyText, 10)}`
       + `${padR(Number.isFinite(hit.upDays) ? `${hit.upDays}天` : '-', 6)}`
       + `${padR(hj10LowerText, 10)}`
-      + `${padR(macdLowerText, 10)}  `
+      + `${padR(macdLowerText, 10)}`
+      + `${padR(dailyDeltaEval(dc).text, 6)}  `
       + `${pad(buyTime, 18)}`,
     );
     if (verbose) {
@@ -913,6 +999,56 @@ export async function scan(options) {
 
   attachDailyContext(hits, options.tdxHome, { dailyTails: dailyTails ?? undefined });
 
+  // 多周期状态（30/60/120分钟 + 日线的 HJ10/MACD 四象限）
+  //   实证：日线「上升减速」时持一天亏损率 47~54%（基准 23.5%）
+  //   需要读命中股票的 .lc5 做聚合，成本与命中数成正比
+  if (hits.length > 0 && options.multiPeriod !== false) {
+    try {
+      attachMultiPeriodState(hits, {
+        tdxHome: options.tdxHome,
+        readLc5As: (file, groupSize) => readLc5As(file, groupSize),
+      });
+    } catch (error) {
+      log(`  ⚠️ 多周期状态计算失败：${error.message}`);
+    }
+  }
+
+  // 剔除负面状态：日线 HJ10 或 MACD 出现「上升减速」
+  let filteredByState = 0;
+  if (hits.length > 0 && options.avoidNegativeState) {
+    const before = hits.length;
+    const keptState = hits.filter((hit) => !isNegativeState(hit).hit);
+    filteredByState = before - keptState.length;
+    hits.length = 0;
+    hits.push(...keptState);
+  }
+
+  // 正向筛选：多周期「下降减速」组合（默认全关，避免信号过少）
+  //   实证（3765 条，2024-11~2026-11，三年全部同向为正）：
+  //     日线双降             保留 47.2%  收益→8.21%  C亏损→10.9%
+  //     日线双降+60分HJ10降减  保留 31.1%  收益→8.77%  C亏损→10.5%
+  //     日线双降+30分MACD降减  保留 14.3%  收益→10.01% C亏损→5.8%
+  let filteredByPositive = 0;
+  const wantDayBothDown = options.requireDayBothDown
+    || options.require60Hj10Down
+    || options.require30MacdDown;   // 后两个参数隐含要求日线双降
+  if (hits.length > 0 && wantDayBothDown) {
+    const before = hits.length;
+    const keptPos = hits.filter((hit) => {
+      const ms = hit.multiState;
+      if (!ms) return false;   // 没有状态数据时剔除（无法判断）
+      const dayHj = ms.hj10?.Day;
+      const dayMacd = ms.macd?.Day;
+      if (dayHj !== STATE.FALL_DECEL || dayMacd !== STATE.FALL_DECEL) return false;
+      if (options.require60Hj10Down && ms.hj10?.['60'] !== STATE.FALL_DECEL) return false;
+      if (options.require30MacdDown && ms.macd?.['30'] !== STATE.FALL_DECEL) return false;
+      return true;
+    });
+    filteredByPositive = before - keptPos.length;
+    hits.length = 0;
+    hits.push(...keptPos);
+  }
+
   // 日线条件筛选：null=不筛选，true=只要该条件成立，false=只要该条件不成立
   let filteredByDaily = 0;
   const hasDailyFilter = options.dailyHj10Down !== null || options.dailyMacdDown !== null;
@@ -936,19 +1072,29 @@ export async function scan(options) {
   // 日线 Delta 安全阈值：规避「盘中信号收盘消失」
   //   Delta = 日线指标当日值 − 前一日值
   //   Delta 接近 0 时，收盘价轻微变化就会让条件翻转
-  //   实测：14:45 时 Delta ≥ 0.2 的翻转率仅 0.2%（不设阈值是 2.3%）
+  //   HJ10Δ 与 MACDΔ 量级差约 40 倍，必须分别设阈值：
+  //     HJ10Δ  典型 ±4    推荐阈值 0.5
+  //     MACDΔ  典型 ±0.13 推荐阈值 0.01
+  //   实测（14:45）：HJ10Δ≥0.5 翻转率 0.09%，MACDΔ≥0.01 翻转率 0.45%，
+  //                 两者同时达标 0.32%，保留 78.5% 信号
   let filteredByDelta = 0;
-  if (options.minDailyDelta !== null && Number.isFinite(options.minDailyDelta)) {
-    const th = options.minDailyDelta;
+  const hj10Th = Number.isFinite(options.minHj10Delta) ? options.minHj10Delta : null;
+  const macdTh = Number.isFinite(options.minMacdDelta) ? options.minMacdDelta : null;
+  if (hj10Th !== null || macdTh !== null) {
     const before = hits.length;
     const keptD = hits.filter((hit) => {
       const dc = hit.dailyCompare;
-      if (!dc) return true;   // 数据缺失时保留
-      const hj10d = dc.hj10Delta;
-      const macdd = dc.macdDelta;
-      // 任一 Delta 有值且低于阈值 → 剔除
-      if (Number.isFinite(hj10d) && hj10d < th) return false;
-      if (Number.isFinite(macdd) && macdd < th) return false;
+      if (!dc) return true;   // 数据缺失时保留（不因缺数据误杀）
+      // HJ10Δ 检查
+      if (hj10Th !== null) {
+        const v = dc.hj10Delta;
+        if (Number.isFinite(v) && v < hj10Th) return false;
+      }
+      // MACDΔ 检查
+      if (macdTh !== null) {
+        const v = dc.macdDelta;
+        if (Number.isFinite(v) && v < macdTh) return false;
+      }
       return true;
     });
     filteredByDelta = before - keptD.length;
@@ -1024,11 +1170,23 @@ export async function scan(options) {
   if (filteredByUpDays > 0) {
     log(`  （连涨条件：连涨 ≥${options.minUpDays} 天；过滤掉 ${filteredByUpDays} 只）`);
   }
-  if (options.minDailyDelta !== null && Number.isFinite(options.minDailyDelta)) {
-    log(`  （日线Delta阈值：HJ10Δ 和 MACDΔ 均 ≥${options.minDailyDelta}；过滤掉 ${filteredByDelta} 只）`);
+  if (hj10Th !== null || macdTh !== null) {
+    const parts = [];
+    if (hj10Th !== null) parts.push(`HJ10Δ ≥ ${hj10Th}`);
+    if (macdTh !== null) parts.push(`MACDΔ ≥ ${macdTh}`);
+    log(`  （日线Delta阈值：${parts.join(' + ')}；过滤掉 ${filteredByDelta} 只）`);
   }
   if (filteredByFresh > 0) {
     log(`  （新鲜度条件：信号距开盘 ≤${options.maxSignalOpen}%；过滤掉 ${filteredByFresh} 只）`);
+  }
+  if (filteredByState > 0) {
+    log(`  （剔除负面状态：日线HJ10或MACD=上升减速；过滤掉 ${filteredByState} 只）`);
+  }
+  if (wantDayBothDown) {
+    const parts = ['日线HJ10降减', '日线MACD降减'];
+    if (options.require60Hj10Down) parts.push('60分HJ10降减');
+    if (options.require30MacdDown) parts.push('30分MACD降减');
+    log(`  （正向筛选：${parts.join(' + ')}；过滤掉 ${filteredByPositive} 只）`);
   }
 
   // 跌幅评级分布（实证：跌幅是最稳定的因子，S 级收益最高）
@@ -1168,42 +1326,52 @@ export function describeParams(options, startDate, endDate) {
 /** 选股结果的列定义（表头 + 类型标记，供 CSV 与 XLSX 共用）。 */
 export const RESULT_COLUMNS = Object.freeze({
   header: [
-    '代码', '名称', '类型', '低点数', '首个低点', '首HJ10', '首DIF', '首收盘',
-    '末个低点', '末HJ10', '末DIF', '末收盘', 'HJ10抬高', '价格跌幅%', '跌幅评级',
-    '买入时间', '买入价', 'T+0最高价', 'T+0最高收益%', 'T+1最高价', 'T+1最高收益%', 'T+2最高价', 'T+2最高收益%',
-    'T日收盘价', 'T日收盘涨跌幅%', 'T+1日内最高涨幅%', 'T+2日内最高涨幅%',
-    'T+1开盘价', 'T+1跳空%', 'T+1竞价收益%', 'T+2竞价收益%',
-    'T日开盘价', '信号距开盘%', '信号距昨收%',
-    'T+1开盘卖%', 'T+1收盘卖%', 'T+2开盘卖%', 'T+2收盘卖%',
-    'T日收盘>20日线', 'T日最高>20日线', '连涨天数',
-    '日线HJ10连跌天数', '日线HJ10', '前一日线HJ10', '日线HJ10是否下降', '日线HJ10Δ',
-    '日线MACD柱', '前一日线MACD柱', '日线MACD柱是否缩小', '日线MACD柱Δ', '拐点明细',
+    // ── 关键判断位 ──
+    '代码', '名称', '类型', '跌幅评级', '连涨天数', '反转评价', '负面状态',
+    '买入价', '买入时间', '低点数', '首个低点', '末个低点', '信号距开盘%', '信号距昨收%',
+    // ── 背离链与日线指标 ──
+    '首HJ10', '首DIF', '首收盘',
+    '末HJ10', '末DIF', '末收盘',
+    'HJ10抬高', '价格跌幅%', '日线HJ10_T',
+    '日线HJ10_T1', '日线HJ10_T减T1', '日线HJ10_T1vsT2下降',
+    '日线HJ10连跌天数', '日线MACD_T', '日线MACD_T1',
+    '日线MACD_T减T1', '日线MACD_T1vsT2缩小',
+    // ── 均线 + 多周期四象限状态 ──
+    'T日收盘>20日线', 'T日最高>20日线', '30分HJ10态', '30分MACD态',
+    '60分HJ10态', '60分MACD态', '120分HJ10态', '120分MACD态',
+    '日线HJ10态', '日线MACD态',
+    // ── T日 ──
+    'T+0最高价', 'T+0最高收益%', 'T日收盘价', 'T日收盘涨跌幅%', 'T日开盘价',
+    // ── T+1 ──
+    'T+1开盘卖%', 'T+1最高收益%', 'T+1收盘卖%', 'T+1竞价收益%',
+    'T+1开盘价', 'T+1最高价', 'T+1日内最高涨幅%', 'T+1跳空%',
+    // ── T+2 ──
+    'T+2开盘卖%', 'T+2最高收益%', 'T+2收盘卖%',
+    'T+2最高价', 'T+2日内最高涨幅%', 'T+2竞价收益%',
+    // ── 明细 ──
+    '拐点明细',
   ],
   // 数值列（写入 xlsx 时作为数字，右对齐）
   numeric: [
     false, false, false, true, false, true, true, true,
-    false, true, true, true, true, true, false,
-    false, true, true, true, true, true, true, true,
-    true, true, true, true,
-    true, true, true, true,
-    true, true, true,
-    true, true, true, true,
-    false, false, true,
-    true, true, true, false, true,
-    true, true, false, true, false,
+    false, true, true, true, true, true, false, true,
+    true, true, false, true, true, true, true, false,
+    false, true, false, false, false, false, false, false,
+    false, false, false, false, false, false, true, true,
+    true, true, true, true, true, true, true, true,
+    true, false, true, true, true, true, true, true,
+    true, true, true, true, false,
   ],
   // 百分比列（写入 xlsx 时套用 % 格式）
   percent: [
     false, false, false, false, false, false, false, false,
-    false, false, false, false, false, true, false,
-    false, false, false, true, false, true, false, true,
-    false, true, true, true,
-    false, true, true, true,
-    false, true, true,
-    true, true, true, true,
-    false, false, false,
-    false, false, false, false, false,
-    false, false, false, false, false,
+    false, false, false, false, false, true, false, false,
+    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false,
+    true, false, true, false, true, false, true, false,
+    true, true, true, true, false, true, true, true,
+    true, true, true, true, false,
   ],
 });
 
@@ -1229,57 +1397,74 @@ export function buildResultRows(hits) {
     // 价格需要乘以精度倍数（ETF 是 10），但 null/undefined 不能参与乘法（会变成 0）
     const price = (v) => (Number.isFinite(v) ? (v * scale).toFixed(3) : '');
     rows.push([
-      `${hit.market}${hit.code}`,
-      hit.name || '',
-      kindLabel(hit.kind ?? SECURITY_KIND.STOCK),
-      hit.chain.length,
-      first.datetime,
-      first.hj10.toFixed(2),
-      num(first.dif, 3),
-      price(first.close),
-      last.datetime,
-      last.hj10.toFixed(2),
-      num(last.dif, 3),
-      price(last.close),
-      hit.hj10Rise.toFixed(2),
-      hit.priceDropPct.toFixed(2),
-      dropGrade(hit.priceDropPct, hit.upDays),
-      lastTurn.datetime,
-      price(perf.buyPrice),
-      price(perf.t0High),
-      num(perf.t0),
-      price(perf.t1High),
-      num(perf.t1),
-      price(perf.t2High),
-      num(perf.t2),
-      price(perf.tClose),
-      num(perf.tDayChange),
-      num(perf.t1Rise),
-      num(perf.t2Rise),
-      price(perf.t1Open),
-      num(perf.t1Gap),
-      num(perf.t1Auction),
-      num(perf.t2Auction),
-      price(perf.tOpen),
-      num(perf.signalFromOpen),
-      num(perf.signalFromPrev),
-      num(perf.sell?.t1Open),
-      num(perf.sell?.t1Close),
-      num(perf.sell?.t2Open),
-      num(perf.sell?.t2Close),
-      hit.ma20?.closeAbove === true ? '是' : hit.ma20?.closeAbove === false ? '否' : '',
-      hit.ma20?.highAbove === true ? '是' : hit.ma20?.highAbove === false ? '否' : '',
-      Number.isFinite(hit.upDays) ? hit.upDays : '',
-      Number.isFinite(hit.dailyDecline) ? hit.dailyDecline : '',
-      num(hit.dailyHj10),
-      num(hit.dailyCompare?.hj10Prev),
-      hit.dailyCompare?.hj10Lower === true ? '是' : hit.dailyCompare?.hj10Lower === false ? '否' : '',
-      num(hit.dailyCompare?.hj10Delta, 2),
-      num(hit.dailyCompare?.macdHist, 4),
-      num(hit.dailyCompare?.macdHistPrev, 4),
-      hit.dailyCompare?.macdLower === true ? '是' : hit.dailyCompare?.macdLower === false ? '否' : '',
-      num(hit.dailyCompare?.macdDelta, 4),
-      detail,
+      // ── 基础信息 ──
+      `${hit.market}${hit.code}`,                                                                              // 代码
+      hit.name || '',                                                                                          // 名称
+      kindLabel(hit.kind ?? SECURITY_KIND.STOCK),                                                              // 类型
+      dropGrade(hit.priceDropPct, hit.upDays),                                                                 // 跌幅评级
+      Number.isFinite(hit.upDays) ? hit.upDays : '',                                                           // 连涨天数
+      dailyDeltaEval(hit.dailyCompare).text,                                                                   // 反转评价
+      (() => { const neg = isNegativeState(hit); return neg.hit ? neg.reasons.join('+') : ''; })(),            // 负面状态
+      price(perf.buyPrice),                                                                                    // 买入价
+      lastTurn.datetime,                                                                                       // 买入时间
+      hit.chain.length,                                                                                        // 低点数
+      first.datetime,                                                                                          // 首个低点
+      last.datetime,                                                                                           // 末个低点
+      num(perf.signalFromOpen),                                                                                // 信号距开盘%
+      num(perf.signalFromPrev),                                                                                // 信号距昨收%
+      // ── 背离链与日线指标 ──
+      first.hj10.toFixed(2),                                                                                   // 首HJ10
+      num(first.dif, 3),                                                                                       // 首DIF
+      price(first.close),                                                                                      // 首收盘
+      last.hj10.toFixed(2),                                                                                    // 末HJ10
+      num(last.dif, 3),                                                                                        // 末DIF
+      price(last.close),                                                                                       // 末收盘
+      hit.hj10Rise.toFixed(2),                                                                                 // HJ10抬高
+      hit.priceDropPct.toFixed(2),                                                                             // 价格跌幅%
+      num(hit.dailyHj10),                                                                                      // 日线HJ10_T
+      num(hit.dailyCompare?.hj10Prev),                                                                         // 日线HJ10_T1
+      num(hit.dailyCompare?.hj10Delta, 2),                                                                     // 日线HJ10_T减T1
+      hit.dailyCompare?.hj10Lower === true ? '是' : hit.dailyCompare?.hj10Lower === false ? '否' : '',           // 日线HJ10_T1vsT2下降
+      Number.isFinite(hit.dailyDecline) ? hit.dailyDecline : '',                                               // 日线HJ10连跌天数
+      num(hit.dailyCompare?.macdHist, 4),                                                                      // 日线MACD_T
+      num(hit.dailyCompare?.macdHistPrev, 4),                                                                  // 日线MACD_T1
+      num(hit.dailyCompare?.macdDelta, 4),                                                                     // 日线MACD_T减T1
+      hit.dailyCompare?.macdLower === true ? '是' : hit.dailyCompare?.macdLower === false ? '否' : '',           // 日线MACD_T1vsT2缩小
+      // ── 均线 + 多周期状态 ──
+      hit.ma20?.closeAbove === true ? '是' : hit.ma20?.closeAbove === false ? '否' : '',                         // T日收盘>20日线
+      hit.ma20?.highAbove === true ? '是' : hit.ma20?.highAbove === false ? '否' : '',                           // T日最高>20日线
+      hit.multiState?.hj10?.['30'] ?? '',                                                                      // 30分HJ10态
+      hit.multiState?.macd?.['30'] ?? '',                                                                      // 30分MACD态
+      hit.multiState?.hj10?.['60'] ?? '',                                                                      // 60分HJ10态
+      hit.multiState?.macd?.['60'] ?? '',                                                                      // 60分MACD态
+      hit.multiState?.hj10?.['120'] ?? '',                                                                     // 120分HJ10态
+      hit.multiState?.macd?.['120'] ?? '',                                                                     // 120分MACD态
+      hit.multiState?.hj10?.Day ?? '',                                                                         // 日线HJ10态
+      hit.multiState?.macd?.Day ?? '',                                                                         // 日线MACD态
+      // ── T日 ──
+      price(perf.t0High),                                                                                      // T+0最高价
+      num(perf.t0),                                                                                            // T+0最高收益%
+      price(perf.tClose),                                                                                      // T日收盘价
+      num(perf.tDayChange),                                                                                    // T日收盘涨跌幅%
+      price(perf.tOpen),                                                                                       // T日开盘价
+      // ── T+1 ──
+      num(perf.sell?.t1Open),                                                                                  // T+1开盘卖%
+      num(perf.t1),                                                                                            // T+1最高收益%
+      num(perf.sell?.t1Close),                                                                                 // T+1收盘卖%
+      num(perf.t1Auction),                                                                                     // T+1竞价收益%
+      price(perf.t1Open),                                                                                      // T+1开盘价
+      price(perf.t1High),                                                                                      // T+1最高价
+      num(perf.t1Rise),                                                                                        // T+1日内最高涨幅%
+      num(perf.t1Gap),                                                                                         // T+1跳空%
+      // ── T+2 ──
+      num(perf.sell?.t2Open),                                                                                  // T+2开盘卖%
+      num(perf.t2),                                                                                            // T+2最高收益%
+      num(perf.sell?.t2Close),                                                                                 // T+2收盘卖%
+      price(perf.t2High),                                                                                      // T+2最高价
+      num(perf.t2Rise),                                                                                        // T+2日内最高涨幅%
+      num(perf.t2Auction),                                                                                     // T+2竞价收益%
+      // ── 明细 ──
+      detail,                                                                                                  // 拐点明细
     ]);
   }
   return rows;
@@ -1511,8 +1696,36 @@ function printHelp() {
     '  --daily-hj10-down=false  只保留日线HJ10不低于前一交易日的（不传则不过滤）',
     '  --daily-macd-down=true   只保留日线MACD柱小于前一交易日的',
     '  --daily-macd-down=false  只保留日线MACD柱不小于前一交易日的（不传则不过滤）',
+    '  --avoid-negative-state   剔除「日线HJ10或MACD = 上升减速」的信号',
+    '                           实证：日线上升减速时持一天亏损率 47~54%',
+    '                                 （基准 23.5%）。剔除后保留 73% 信号，',
+    '                                 亏损率降 37~48%，收益 +1.27%，三年全部改善',
+    '  --require-day-both-down  只保留「日线HJ10=下降减速 且 日线MACD=下降减速」',
+    '                           实证：保留 47% 信号，收益 6.19%→8.21%，',
+    '                                 C亏损率 23.5%→10.9%，三年全部为正',
+    '  --require-60hj10-down    在上面基础上再加「60分HJ10=下降减速」（隐含日线双降）',
+    '                           实证：保留 31% 信号，收益→8.77%，C亏损率→10.5%',
+    '                                 三年最小提升 +1.76%（所有组合中最稳）',
+    '  --require-30macd-down    在上面基础上再加「30分MACD=下降减速」（隐含日线双降）',
+    '                           实证：保留 14% 信号，收益→10.01%，C亏损率→5.8%',
+    '                           注意：这三个参数默认全关，因为会大幅减少信号数',
+    '                           如需组合，可同时传多个（会叠加）',
+    '  --no-multi-period        不计算多周期状态（默认开启）',
+    '                           状态列：30/60/120分钟/日线 的 HJ10 与 MACD 四象限',
+    '                           定义：上升加速=d1>0且d2>d1，上升减速=d1>0且0<d2<=d1',
+    '                                 下降加速=d1<0且d2<d1，下降减速=d1<0且d1<=d2<0',
     '  --min-up-days=N          只保留日线连涨 ≥N 天的（默认 0 不过滤）',
     '                           实证：连涨0天尾盘亏钱率66.9%，连涨≥3天仅29.9%',
+    '--min-hj10-delta=N       只保留 日线HJ10_T减T1 ≥ N 的（默认不过滤）',
+    '                           ⚠️ 仅限盘后使用：盘中扫描时该值用最新价算，',
+    '                              收盘会变。实测 14:45 时双向偏差：',
+    '                              · 盘中达标但收盘不达标（消失）14.4%',
+    '                              · 收盘达标但盘中抓不到（凭空出现）17.6%',
+    '                              15:00 后扫描偏差为 0%。',
+    '                           参考值 0.5（盘后用它筛「日线指标在上升」）',
+    '  --min-macd-delta=N       只保留 日线MACD_T减T1 ≥ N 的（默认不过滤）',
+    '                           ⚠️ 同上，仅限盘后使用（HJ10 与 MACD 量级差约 40 倍）',
+    '                           参考值 0.01',
     '  --max-signal-open=N      只保留「信号距开盘涨幅 ≤N%」的（默认不过滤）',
     '                           实证：信号出现时仍在跌 → T+1平均7.09%，≥3%占87%',
     '                                 信号出现时已涨3~5% → T+1平均2.78%，≥3%占30%',
