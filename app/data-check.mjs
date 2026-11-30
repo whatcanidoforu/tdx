@@ -11,7 +11,8 @@
  *   · 支持把明细导出 CSV
  *
  * 用法：
- *   node data-check.mjs                     检查全部（5分钟 + 日线）
+ *   node data-check.mjs                     检查全部（5分钟 + 日线），只统计个股
+ *   node data-check.mjs --all               统计全部文件（含债券/ETF，数字会很大）
  *   node data-check.mjs --period=5min       只查 5 分钟线
  *   node data-check.mjs --period=day        只查日线
  *   node data-check.mjs --market=sh         只查沪市
@@ -117,6 +118,7 @@ function parseArgs(argv) {
   for (const arg of argv) {
     if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg === '--export') options.export = true;
+    else if (arg === '--all') options.all = true;
     else if (arg.startsWith('--period=')) {
       const value = arg.slice(9).toLowerCase();
       const key = value === '5' || value === '5min' || value === '5m' ? '5min'
@@ -165,6 +167,42 @@ const padR = (text, width) => ' '.repeat(Math.max(0, width - EW(text))) + String
  * @param {{code?: string, limit?: number}} [options]
  * @returns {{files: object[], errors: number}}
  */
+/**
+ * 判断代码是否为「个股」（排除债券、基金、指数等）。
+ *
+ * 用途：数据体检默认只统计股票，否则债券/ETF 会污染统计。
+ *   实测沪深两市 5 分钟文件 5.3 万个，其中股票只有 5 千多，
+ *   其余是债券（sh010xxx / sh018xxx）、ETF 等，它们只有几天数据，
+ *   会把「起始日分布」拉成一堆 2026-11-06，看起来像数据缺失。
+ *
+ * 沪深股票：
+ *   sh: 60xxxx（主板）、68xxxx（科创板）
+ *   sz: 00xxxx（主板）、30xxxx（创业板）
+ * 北交所股票：
+ *   bj: 92xxxx（新代码）、83xxxx / 87xxxx / 88xxxx（旧代码）
+ *
+ * @param {string} market sh|sz|bj
+ * @param {string} code 6 位代码
+ * @returns {boolean}
+ */
+export function isStockCode(market, code) {
+  if (!/^\d{6}$/.test(code)) return false;
+  if (market === 'sh') return /^(60|68)/.test(code);
+  if (market === 'sz') return /^(00|30)/.test(code);
+  if (market === 'bj') return /^(92|83|87|88)/.test(code);
+  return false;
+}
+
+/**
+ * 扫描某市场某周期的全部文件。
+ *
+ * @param {string} tdxHome
+ * @param {string} market
+ * @param {object} period
+ * @param {{code?: string, all?: boolean}} [options]
+ *   all=true 时统计全部文件（含债券/ETF），默认只统计个股
+ * @returns {{files: object[], errors: number, missing?: boolean}}
+ */
 export function scanMarket(tdxHome, market, period, options = {}) {
   const dir = join(tdxHome, 'vipdoc', market, period.dir);
   let names;
@@ -181,6 +219,8 @@ export function scanMarket(tdxHome, market, period, options = {}) {
     const match = /^[a-z]{2}(\d{6})\.(?:lc5|day)$/i.exec(name);
     if (!match) continue;
     const code = match[1];
+    // 默认只统计个股（--all 时统计全部）
+    if (!options.all && !isStockCode(market, code)) continue;
     if (options.code && code !== options.code) continue;
     const range = readFileRange(join(dir, name), period);
     if (range.first === null || range.last === null) {
@@ -316,6 +356,7 @@ export async function runCheck(options) {
   log(`  目录：${options.tdxHome}`);
   const periodNames = options.periods.map((key) => PERIODS[key].label).join(' + ');
   log(`  检查：${periodNames}，市场：${options.markets.join('/')}`);
+  log(`  范围：${options.all ? '全部文件（含债券/ETF）' : '仅个股（排除债券/ETF，用 --all 看全部）'}`);
   if (options.code) log(`  只查：${options.code.market}${options.code.code}`);
   log('');
 
@@ -331,6 +372,7 @@ export async function runCheck(options) {
       const { files, errors, missing } = scanMarket(options.tdxHome, market, period, {
         code: options.code?.code,
         limit: options.limit,
+        all: options.all === true,
       });
       if (missing) {
         log(`  ${market.toUpperCase()} 目录不存在，跳过`);

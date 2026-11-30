@@ -85,11 +85,21 @@ function encodeZipDate(dateStr) {
 /**
  * 把错误信息归类成 ASCII 代码（进度文件里不用中文，避免编码问题）。
  *
+ * 分类要点：
+ *   'rejected'   主站明确拒绝该代码（错误码 0x0）→ 退市/停牌，重试无意义
+ *   'network'    真正的网络问题 → 应等待重连
+ *   'no-server-data'  服务端返回空但不是拒绝
+ *
  * @param {string} msg
  * @returns {string}
  */
 function errorCode(msg) {
   const s = String(msg ?? '');
+  // 【关键】主站拒绝：K线请求被拒绝，错误码 0x0
+  //   这类代码是退市/长期停牌的，主站永久拒绝，重试毫无意义
+  if (/K线请求被拒绝|BARS_REJECTED/i.test(s)) {
+    return /0x0\b|0x00\b/.test(s) ? 'rejected' : 'server-rejected';
+  }
   if (/网络中断|无法连接主站|network|ECONN|timeout|socket/i.test(s)) return 'network';
   if (/主站无数据/.test(s)) return 'no-server-data';
   if (/order-error/.test(s)) return 'order-error';
@@ -99,6 +109,37 @@ function errorCode(msg) {
   if (/写入校验失败|写入后校验失败/.test(s)) return 'write-verify-failed';
   if (/ENOENT|no such file/i.test(s)) return 'file-not-found';
   return 'other';
+}
+
+/**
+ * 该错误是否算作「网络中断」候选。
+ *
+ * 只有真正可能导致断网的错误才计入连续失败计数；
+ * 主站拒绝（退市股）不算，否则 8 只退市股连在一起会误判成断网。
+ *
+ * @param {string} msg
+ * @returns {boolean}
+ */
+function isNetworkError(msg) {
+  const code = errorCode(msg);
+  return code === 'network' || code === 'no-server-data';
+}
+
+/**
+ * 该错误是否值得重试。
+ *
+ * · 主站拒绝（rejected）→ 不重试（永久失败）
+ * · 校验失败         → 不重试（数据本身有问题）
+ * · 网络问题         → 重试
+ *
+ * @param {string} msg
+ * @returns {boolean}
+ */
+function isRetryable(msg) {
+  const code = errorCode(msg);
+  if (code === 'rejected' || code === 'server-rejected') return false;
+  if (code === 'validation-failed' || code === 'write-verify-failed') return false;
+  return true;
 }
 
 /* ---------------------------------------------------------- 进度管理 */
@@ -252,6 +293,17 @@ async function ensureConnected(client) {
   return false;
 }
 
+/**
+ * 拉取一只股票的全部 5 分钟历史。
+ *
+ * 错误处理（关键）：
+ *   · 连接类错误 → 抛「网络错误」，外层会重试整只股票
+ *   · 【主站拒绝】（错误码 0x0）→ 抛「主站拒绝」，外层标记永久失败、不重试
+ *   · 其它错误（如标的不支持深翻）→ 当作到此为止，break
+ *
+ * 改动前的问题：主站拒绝被 break 静默吞掉 → bars 为空 →
+ *   外层报「主站无数据（可能网络中断）」→ 误判断网，白等 2 分钟。
+ */
 async function fetchAll5min(client, market, code) {
   const marketId = market === 'sh' ? 1 : market === 'sz' ? 0 : 2;
   const all = [];
@@ -268,12 +320,17 @@ async function fetchAll5min(client, market, code) {
         category: PERIOD.MIN5, start: page * PAGE_SIZE, count: PAGE_SIZE,
       });
     } catch (error) {
+      const msg = String(error.message ?? '');
       // 连接类错误向上抛，让外层重试整只股票
-      if (/timeout|ECONN|socket|closed|reset|EPIPE|ALL_HOSTS/i.test(error.message)) {
+      if (/timeout|ECONN|socket|closed|reset|EPIPE|ALL_HOSTS/i.test(msg)) {
         client.destroy();
-        throw new Error(`网络错误：${error.message}`);
+        throw new Error(`网络错误：${msg}`);
       }
-      break;   // 其它错误（如标的不支持深翻）当作到此为止
+      // 主站明确拒绝：这是退市/停牌代码，永久失败
+      if (/K线请求被拒绝|BARS_REJECTED/i.test(msg)) {
+        throw new Error(`主站拒绝：${msg}`);
+      }
+      break;   // 其它错误当作到此为止
     }
     if (!bars || bars.length === 0) break;
     all.push(...bars);
@@ -422,7 +479,7 @@ async function main() {
   process.on('SIGINT', onInterrupt);
   process.on('SIGTERM', onInterrupt);
 
-  const stats = { ok: 0, skip: 0, fail: 0, added: 0 };
+  const stats = { ok: 0, skip: 0, fail: 0, added: 0, rejected: 0 };
   let lastSave = 0;
   let consecutiveFail = 0;
 
@@ -517,6 +574,8 @@ async function main() {
         success = true;
       } catch (error) {
         lastError = error.message;
+        // 不可重试的错误（主站拒绝 / 校验失败）：立刻放弃，不浪费重试次数
+        if (!isRetryable(lastError)) break;
         if (attempt < MAX_RETRY) {
           await new Promise((r) => setTimeout(r, RETRY_DELAY * attempt));
         }
@@ -524,15 +583,35 @@ async function main() {
     }
 
     if (!success) {
+      const reason = errorCode(lastError);
+      // 主站拒绝 = 退市/停牌，标记为永久失败（重新跑也不会变）
+      const permanent = reason === 'rejected' || reason === 'server-rejected';
       progress.items[symbol] = {
-        status: 'failed', reason: errorCode(lastError), detail: lastError,
+        status: permanent ? 'rejected' : 'failed',
+        reason,
+        detail: lastError,
         at: new Date().toISOString(),
       };
-      stats.fail += 1;
-      consecutiveFail += 1;
-      if (stats.fail <= 10) console.log(`${prog} ${symbol} ✘ ${lastError}`);
+      // 永久拒绝单独计数，不算「失败」（避免每次跑都报失败）
+      if (permanent) {
+        stats.rejected = (stats.rejected ?? 0) + 1;
+        if (stats.rejected <= 10) {
+          console.log(`${prog} ${symbol} ⊘ 主站拒绝（退市/停牌，跳过）`);
+        }
+      } else {
+        stats.fail += 1;
+        if (stats.fail <= 10) console.log(`${prog} ${symbol} ✘ ${lastError}`);
+      }
 
-      // 连续失败说明大概率断网了：暂停并等待网络恢复
+      // 【关键】只有真正的网络错误才累加「连续失败」，用于判断断网
+      //   主站拒绝（退市股）不计入，否则连续 8 只退市股会误判成断网
+      if (isNetworkError(lastError)) {
+        consecutiveFail += 1;
+      } else {
+        consecutiveFail = 0;
+      }
+
+      // 连续网络失败说明大概率断网了：暂停并等待网络恢复
       if (consecutiveFail >= OFFLINE_THRESHOLD) {
         saveProgress(progress);
         console.log('');
@@ -580,9 +659,17 @@ async function main() {
 
   console.log('');
   console.log('='.repeat(70));
-  console.log(`完成：新增 ${stats.ok}，跳过 ${stats.skip}，失败 ${stats.fail}`);
+  const rejectedCount = stats.rejected ?? 0;
+  let summary = `完成：新增 ${stats.ok}，跳过 ${stats.skip}，失败 ${stats.fail}`;
+  if (rejectedCount > 0) summary += `，主站拒绝 ${rejectedCount}`;
+  console.log(summary);
   console.log(`新增记录：${stats.added.toLocaleString()} 条`);
   console.log(`进度已保存：${PROGRESS_FILE}`);
+  if (rejectedCount > 0) {
+    console.log('');
+    console.log(`ℹ️ ${rejectedCount} 只被主站拒绝（退市/长期停牌），不是网络问题。`);
+    console.log('   这些代码主站永久拒绝，重试也不会成功，已自动跳过。');
+  }
   if (stats.fail > 0) {
     console.log('');
     console.log('有失败项，可以稍后重试：');
