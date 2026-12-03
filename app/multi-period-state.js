@@ -236,6 +236,8 @@ export function readDayBars(tdxHome, market, code) {
 export function attachMultiPeriodState(hits, options) {
   const tdxHome = options.tdxHome;
   const readLc5As = options.readLc5As;
+  // 主站补的日线（Map: symbol → bars），用于补齐「本地日线缺当天」的情况
+  const dailyTails = options.dailyTails ?? null;
   if (!readLc5As) return hits;
 
   // 按股票聚合，避免重复读文件
@@ -313,6 +315,22 @@ export function attachMultiPeriodState(hits, options) {
       // 日线（延迟加载）
       if (dayBars === null) {
         dayBars = readDayBars(tdxHome, market, code);
+        // 本地日线可能缺当天（通达信收盘后不一定立刻落盘）。
+        // 有主站补丁时先合并，否则「日线HJ10态/日线MACD态」会是空的。
+        const patch = dailyTails ? dailyTails.get(sym) : null;
+        if (patch && patch.length > 0 && patch[0]) {
+          const map = new Map();
+          for (const b of dayBars) map.set(Number(b.date), b);
+          for (const b of patch) {
+            const d = Number(String(b.date).replace(/-/g, ''));
+            if (!d) continue;
+            map.set(d, {
+              date: d,
+              open: b.open, high: b.high, low: b.low, close: b.close,
+            });
+          }
+          dayBars = [...map.values()].sort((a, b) => a.date - b.date);
+        }
         indDay = dayBars.length >= 60 ? calcIndicators(dayBars) : null;
       }
       if (indDay) {

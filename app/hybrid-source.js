@@ -94,6 +94,12 @@ export async function fetchBarsHybrid(options) {
   const groupSize = options.groupSize === undefined ? 3 : options.groupSize;
   const today = options.today ?? localToday();
   const log = options.log ?? (() => {});
+  // 【关键】扫描历史区间时不需要「今天之后」的数据。
+  //   传 cutoffDate（扫描的结束日期）后，主站返回的超出该日期的 K 线会被丢弃：
+  //   · 缺口分析不会把「今天」误判成缺口（消除无谓的「补缺口 N」日志）
+  //   · 合并结果不会混入扫描区间之外的数据
+  //   例：扫 2026-12-02 而今天是 12-03 时，12-03 的数据与本轮无关。
+  const cutoff = options.cutoffDate ? String(options.cutoffDate).replace(/-/g, '') : null;
 
   const results = new Map();
   let index = 0;
@@ -157,6 +163,13 @@ export async function fetchBarsHybrid(options) {
         if (body.length > 2) probe = sanitizeBars(parseBars(body, { category }));
       } catch {
         failed += 1;
+      }
+
+      // 2.5) 按扫描结束日期截断：超出扫描区间的 K 线与本轮无关
+      //   不加这步的话，扫 2026-12-02 时主站返回的 12-03 数据会被当成「缺口」，
+      //   日志出现「补缺口 500」这种误导信息，且多做大量无用合并。
+      if (cutoff) {
+        probe = probe.filter((bar) => String(bar.date) <= cutoff);
       }
 
       // 3) 检测缺口并用主站数据补齐

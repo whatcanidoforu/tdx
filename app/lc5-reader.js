@@ -47,17 +47,93 @@ export function decodeRecord(buffer, offset) {
 
 /**
  * 读取单个 .lc5 文件为 5 分钟 K 线数组。
+ *
  * @param {string} file
+ * @param {number} [tailRecords] 只读最后 N 条原始记录（0/省略 = 全部）
+ *   ⚠️ 注意：这是相对**文件末尾**（最新日期）计算的。
+ *   扫描历史区间请用 readLc5Range()，它按扫描结束日期锚定。
  * @returns {object[]}
  */
-export function readLc5(file) {
+export function readLc5(file, tailRecords = 0) {
   const size = statSync(file).size;
-  const count = Math.floor(size / RECORD_BYTES);
-  if (count === 0) return [];
+  const total = Math.floor(size / RECORD_BYTES);
+  if (total === 0) return [];
+
+  // 只读尾部：跳过前面的记录，直接从 startRecord 开始读
+  const skip = tailRecords > 0 && tailRecords < total ? total - tailRecords : 0;
+  const count = total - skip;
+  return readRecordsRange(file, skip, count);
+}
+
+/**
+ * 在文件中二分查找「最后一条日期 ≤ 目标日期的记录」下标。
+ *
+ * @param {number} fd
+ * @param {number} total
+ * @param {number} targetDate YYYYMMDD
+ * @returns {number} 找不到返回 -1
+ */
+function findLastIndexUpTo(fd, total, targetDate) {
+  const buf = Buffer.alloc(2);
+  let lo = 0;
+  let hi = total - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    readSync(fd, buf, 0, 2, mid * RECORD_BYTES);
+    const zip = buf.readUInt16LE(0);
+    const year = (zip >> 11) + 2004;
+    const month = Math.trunc((zip % 2048) / 100);
+    const day = (zip % 2048) % 100;
+    const date = year * 10000 + month * 100 + day;
+    if (date <= targetDate) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans;
+}
+
+/**
+ * 在文件中二分查找「第一条日期 ≥ 目标日期的记录」下标。
+ *
+ * @param {number} fd
+ * @param {number} total
+ * @param {number} targetDate YYYYMMDD
+ * @returns {number} 找不到返回 total
+ */
+function findFirstIndexFrom(fd, total, targetDate) {
+  const buf = Buffer.alloc(2);
+  let lo = 0;
+  let hi = total - 1;
+  let ans = total;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    readSync(fd, buf, 0, 2, mid * RECORD_BYTES);
+    const zip = buf.readUInt16LE(0);
+    const year = (zip >> 11) + 2004;
+    const month = Math.trunc((zip % 2048) / 100);
+    const day = (zip % 2048) % 100;
+    const date = year * 10000 + month * 100 + day;
+    if (date >= targetDate) {
+      ans = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return ans;
+}
+
+/** 读取指定下标的记录区间并解码。 */
+function readRecordsRange(file, startIndex, count) {
+  if (count <= 0) return [];
   const buffer = Buffer.alloc(count * RECORD_BYTES);
   const fd = openSync(file, 'r');
   try {
-    readSync(fd, buffer, 0, count * RECORD_BYTES, 0);
+    readSync(fd, buffer, 0, count * RECORD_BYTES, startIndex * RECORD_BYTES);
   } finally {
     closeSync(fd);
   }
@@ -66,6 +142,74 @@ export function readLc5(file) {
     bars[index] = decodeRecord(buffer, index * RECORD_BYTES);
   }
   return bars;
+}
+
+/**
+ * 按扫描区间读取 .lc5，只取「起始日期前的暖机数据 + 扫描区间」。
+ *
+ * ============================================================
+ * 为什么不能用「文件末尾往前 N 根」
+ * ============================================================
+ * 扫 2026-05-05 ~ 2026-05-31 时，若按文件末尾（2026-12-02）往前读 2400 根，
+ * 得到的是 2026-10 ~ 2026-12 的数据，**完全不含 5 月**，扫描结果必然是 0 条。
+ *
+ * 正确的锚点是「扫描区间的结束日期」：
+ *   读到 endDate 为止，再往前多读 warmup 根作为指标暖机。
+ *
+ * ============================================================
+ * 参数语义
+ * ============================================================
+ * warmupRecords = 在 startDate **之前**额外多读多少根（用于指标暖机）。
+ *   不是「总读取根数」。实际读取根数 = 区间内的根数 + warmupRecords。
+ *
+ * forwardRecords = 在 endDate **之后**额外多读多少根。
+ *   为什么需要：回测要算 T+1/T+2 收益，必须能看到信号日之后的 K 线。
+ *   只读到 endDate 的话，区间末尾几天的 T+1/T+2 全是空的。
+ *   2 个交易日 = 96 根，取 300 根（≈6 天）留足余量。
+ *
+ * @param {string} file
+ * @param {string|number} startDate YYYYMMDD
+ * @param {string|number} endDate YYYYMMDD
+ * @param {number} warmupRecords 起始日期前额外读取的根数（0 = 不裁剪，读全部）
+ * @param {number} [forwardRecords] 结束日期后额外读取的根数（默认 300）
+ * @returns {object[]}
+ */
+export function readLc5Range(file, startDate, endDate, warmupRecords = 0, forwardRecords = 300) {
+  // warmup=0 表示不启用裁剪，沿用全量读取
+  if (!warmupRecords || warmupRecords <= 0 || !startDate || !endDate) {
+    return readLc5(file, 0);
+  }
+
+  const size = statSync(file).size;
+  const total = Math.floor(size / RECORD_BYTES);
+  if (total === 0) return [];
+
+  const startNum = Number(String(startDate).replace(/[^\d]/g, ''));
+  const endNum = Number(String(endDate).replace(/[^\d]/g, ''));
+
+  const fd = openSync(file, 'r');
+  let from;
+  let to;
+  try {
+    // 结束位置：最后一条日期 ≤ endDate 的记录，再向后多读 forwardRecords 根
+    const lastIdx = findLastIndexUpTo(fd, total, endNum);
+    if (lastIdx < 0) return [];   // 文件全部晚于 endDate，无可用数据
+
+    // 起始位置：第一条日期 ≥ startDate 的记录，再往前推 warmup 根
+    const firstIdx = findFirstIndexFrom(fd, total, startNum);
+    // firstIdx 可能等于 total（startDate 晚于文件末尾）→ 用 lastIdx+1 兜底
+    const anchor = Math.min(firstIdx, lastIdx + 1);
+
+    from = Math.max(0, anchor - warmupRecords);
+    // 向后延伸，但不超过文件末尾
+    to = Math.min(total - 1, lastIdx + Math.max(0, forwardRecords));
+  } finally {
+    closeSync(fd);
+  }
+
+  const count = to - from + 1;
+  if (count <= 0) return [];
+  return readRecordsRange(file, from, count);
 }
 
 /**
@@ -131,9 +275,25 @@ export function mergeTo15Min(bars5) {
  *
  * @param {string} file `.lc5` 文件路径
  * @param {number} groupSize 合并根数（1=5分钟，3=15分钟，6=30分钟）
+ * @param {number} [tailRecords] 只读文件末尾 N 条（0/省略 = 全部）
+ *   扫历史区间请改用 readLc5AsRange()
  */
-export function readLc5As(file, groupSize) {
-  return mergeBars(readLc5(file), groupSize);
+export function readLc5As(file, groupSize, tailRecords = 0) {
+  return mergeBars(readLc5(file, tailRecords), groupSize);
+}
+
+/**
+ * 按周期读取，且按扫描区间裁剪（推荐用于扫描历史区间）。
+ *
+ * @param {string} file
+ * @param {number} groupSize
+ * @param {string|number} startDate
+ * @param {string|number} endDate
+ * @param {number} warmupRecords 起始日期前额外读取的 5 分钟根数
+ * @param {number} [forwardRecords] 结束日期后额外读取的根数（默认 300，供 T+1/T+2 回测）
+ */
+export function readLc5AsRange(file, groupSize, startDate, endDate, warmupRecords = 0, forwardRecords = 300) {
+  return mergeBars(readLc5Range(file, startDate, endDate, warmupRecords, forwardRecords), groupSize);
 }
 
 /**

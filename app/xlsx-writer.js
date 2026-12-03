@@ -215,16 +215,22 @@ function buildSheetXml(sheet) {
   const columnCount = Math.max(header.length, ...rows.map((r) => r.length), 1);
 
   // 计算列宽：取表头与数据的前 200 行，估算最大显示宽度
+  //
+  // 余量说明：表头单元格带「自动筛选」下拉箭头，会占掉约 2~3 个字符宽度，
+  // 只留 2 的余量会把表头最后一个字挤出可视区（如「30分HJ10态」显示成「30分HJ10」）。
+  // 所以表头单独留 4，数据留 2。
   const widths = [];
   for (let col = 0; col < columnCount; col += 1) {
-    let maxWidth = displayWidth(header[col] ?? '');
+    const headerWidth = displayWidth(header[col] ?? '');
+    let maxDataWidth = 0;
     const limit = Math.min(rows.length, 200);
     for (let i = 0; i < limit; i += 1) {
       const width = displayWidth(rows[i]?.[col] ?? '');
-      if (width > maxWidth) maxWidth = width;
+      if (width > maxDataWidth) maxDataWidth = width;
     }
-    // 留 2 字符余量，限制在 8~60 之间
-    widths.push(Math.min(60, Math.max(8, maxWidth + 2)));
+    const need = Math.max(headerWidth + 4, maxDataWidth + 2);
+    // 限制在 8~60 之间
+    widths.push(Math.min(60, Math.max(8, need)));
   }
   if (Array.isArray(meta.widths)) {
     meta.widths.forEach((w, i) => { if (w) widths[i] = w; });

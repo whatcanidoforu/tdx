@@ -231,8 +231,11 @@ function todayCompact(now = new Date()) {
  *    .lc5 里存的是 minutes（从 0 点起的分钟数，如 14:40 → 880）。
  *    这里必须转换，否则合并时 key 全是 date-undefined，导致每条都被当新增。
  *
+ * ⚠️ 开盘前主站会返回「占位 bar」：当天第一根 09:35、成交量 0、价格等于昨收。
+ *    这类数据必须丢弃，否则会误判「当天已有数据」，导致补全工具认为已最新。
+ *
  * @param {object} bar
- * @returns {object}
+ * @returns {object|null} 无效数据返回 null
  */
 function fromServerBar(bar) {
   const date = Number(String(bar.date).replace(/-/g, ''));
@@ -244,6 +247,11 @@ function fromServerBar(bar) {
     if (m) minutes = Number(m[1]) * 60 + Number(m[2]);
   }
   if (!Number.isFinite(minutes)) minutes = 0;
+  const volume = bar.volume ?? 0;
+  const amount = bar.amount ?? 0;
+  // 开盘前的占位 bar：成交量为 0（或四价全等且量 0）→ 丢弃
+  //   实测 20261203 09:35 返回 O=C=10.26 V=0，是空壳
+  if (!(volume > 0) && !(amount > 0)) return null;
   return {
     date,
     minutes,
@@ -251,7 +259,7 @@ function fromServerBar(bar) {
     high: bar.high,
     low: bar.low,
     close: bar.close,
-    amount: bar.amount ?? 0,
+    amount,
     volume: bar.volume ?? 0,
   };
 }
@@ -322,6 +330,38 @@ function saveProgress(p) {
   } catch { /* 忽略 */ }
 }
 
+/* ---------------------------------------------------------- 连接管理 */
+
+/**
+ * 检查并恢复连接。
+ *
+ * 断网或主站踢连接后 socket 会变成 destroyed，
+ * 此时继续调用 fetchBars 会报「Cannot call write after a stream was destroyed」。
+ * 必须 destroy() 清空 connection 再 connect() 重建。
+ *
+ * @param {object} client BarsClient 实例
+ * @param {boolean} [quiet] 不打印重建日志
+ * @returns {Promise<boolean>} 是否可用
+ */
+async function ensureConnected(client, quiet = false) {
+  const socket = client.connection?.socket;
+  const alive = socket && !socket.destroyed && socket.readyState === 'open';
+  if (alive) return true;
+  // 连接已断，重建
+  try { client.destroy(); } catch { /* 忽略 */ }
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    try {
+      await client.connect();
+      if (!quiet) console.log('  ⟳ 连接已断开，已自动重连');
+      return true;
+    } catch {
+      if (attempt === 5) return false;
+      await new Promise((r) => setTimeout(r, 3000 * attempt));
+    }
+  }
+  return false;
+}
+
 /* ---------------------------------------------------------- 主流程 */
 
 async function main() {
@@ -336,9 +376,13 @@ async function main() {
   console.log(`市场：${opt.markets.join(',')}`);
   console.log('');
 
-  // 1. 收集需要补的股票
-  const todo = [];
-  const stat = { total: 0, uptodate: 0, missing: 0, empty: 0 };
+  // 1. 扫描全部本地文件，记录每只的最后日期
+  //
+  // 【关键】这里不提前判定「是否需要补」，因为判定基准要用主站的实际最新日期。
+  //   断链后有些股票会停在较早日期（如 11-30），而其它已到 12-02；
+  //   如果拿「本地最大日期」和主站比，会漏掉这些落后的股票。
+  const allStocks = [];
+  const stat = { total: 0, empty: 0 };
   const lastDateDist = new Map();
 
   for (const mk of opt.markets) {
@@ -355,16 +399,25 @@ async function main() {
       const file = path.join(dir, name);
       const last = lastDateOf(file);
       if (last === null) { stat.empty += 1; continue; }
-      const key = String(last);
-      lastDateDist.set(key, (lastDateDist.get(key) ?? 0) + 1);
-      if (last >= target) { stat.uptodate += 1; continue; }
-      todo.push({ market: mk, code, symbol: `${mk}${code}`, file, last });
+      lastDateDist.set(String(last), (lastDateDist.get(String(last)) ?? 0) + 1);
+      allStocks.push({ market: mk, code, symbol: `${mk}${code}`, file, last });
     }
   }
 
+  const maxLocal = lastDateDist.size > 0
+    ? Math.max(...[...lastDateDist.keys()].map(Number)) : null;
+  const minLocal = lastDateDist.size > 0
+    ? Math.min(...[...lastDateDist.keys()].map(Number)) : null;
+
   console.log(`扫描：${stat.total} 只股票`);
-  console.log(`  已最新（最后日期 ≥ ${target}）：${stat.uptodate}`);
-  console.log(`  需要补全：${todo.length}`);
+  if (maxLocal !== null) {
+    console.log(`  本地日期范围：${minLocal} ~ ${maxLocal}`);
+    if (minLocal !== maxLocal) {
+      // 列出落后的股票数量，提示可能是断链导致
+      const behind = allStocks.filter((s) => s.last < maxLocal).length;
+      if (behind > 0) console.log(`  其中 ${behind} 只落后于本地最新日期（可能是之前断链）`);
+    }
+  }
   if (stat.empty > 0) console.log(`  空文件：${stat.empty}`);
   console.log('');
   if (lastDateDist.size > 0 && opt.status) {
@@ -374,21 +427,91 @@ async function main() {
     console.log('');
   }
 
+  // --status 不联网：直接按「今天」为基准报告缺口，供人工判断
   if (opt.status) {
-    if (todo.length === 0) {
-      console.log(`✔ 全部已到 ${target}，无需补全`);
+    const statusTarget = target;
+    const need = allStocks.filter((s) => s.last < statusTarget);
+    console.log(`（按目标日期 ${statusTarget} 统计，未联网核对主站）`);
+    console.log('');
+    if (need.length === 0) {
+      console.log(`✔ 全部已到 ${statusTarget}，无需补全`);
     } else {
-      console.log(`需要补全 ${todo.length} 只：`);
+      console.log(`需要补全 ${need.length} 只：`);
       const byDate = new Map();
-      for (const t of todo) byDate.set(t.last, (byDate.get(t.last) ?? 0) + 1);
+      for (const t of need) byDate.set(t.last, (byDate.get(t.last) ?? 0) + 1);
       [...byDate.entries()].sort((a, b) => a[0] - b[0]).slice(0, 10)
         .forEach(([d, c]) => console.log(`  最后日期 ${d}: ${c} 只`));
     }
     return;
   }
 
+  // 2. 【预检】探测主站实际最新交易日
+  //
+  // 用途：确定「真正能补到哪一天」。
+  //   · 开盘前 / 主站未更新 → serverLast = 本地已有日期 → 无需补全
+  //   · 断链后部分股票落后     → 这些股票仍会被补到 serverLast
+  //
+  // 注意：判定基准是「每只股票自己的最后日期 vs serverLast」，
+  //   不是「本地最大日期 vs serverLast」，否则会漏掉落后的股票。
+  let serverLast = null;
+  if (allStocks.length > 0) {
+    const { BarsClient: ProbeClient, PERIOD: ProbePeriod } = await import('../market-bars.js');
+    const probe = new ProbeClient();
+    try {
+      await probe.connect();
+      const probeTarget = allStocks[0];
+      const marketId = MARKETS.find((m) => m.key === probeTarget.market).id;
+      const bars = await probe.fetchBars(marketId, probeTarget.code, {
+        category: ProbePeriod.MIN5, count: 100,
+      });
+      // 取最后一个「真实」bar（成交量 > 0），忽略开盘前的占位 bar
+      const real = bars.filter((b) => (b.volume ?? 0) > 0 || (b.amount ?? 0) > 0);
+      if (real.length > 0) {
+        serverLast = Number(String(real[real.length - 1].date).replace(/-/g, ''));
+      }
+    } catch (error) {
+      console.log(`⚠️ 预检失败（${error.message}），按本地目标日期处理`);
+    } finally {
+      try { probe.destroy(); } catch { /* 忽略 */ }
+    }
+  }
+
+  // 实际目标日期 = min(用户指定日期, 主站最新日期)
+  //   主站没有新数据时 effectiveTarget 会 ≤ 所有本地日期 → todo 为空
+  let effectiveTarget = target;
+  if (serverLast !== null && serverLast < target) {
+    effectiveTarget = serverLast;
+  }
+  if (serverLast !== null) {
+    console.log(`主站最新交易日：${serverLast}`);
+    console.log(`补全目标日期：${effectiveTarget}`);
+    console.log('');
+  }
+
+  // 3. 逐只判定是否需要补（用自己的日期比较，不用全局最大日期）
+  const todo = allStocks.filter((s) => s.last < effectiveTarget);
+  const uptodate = allStocks.length - todo.length;
+  console.log(`  已最新（最后日期 ≥ ${effectiveTarget}）：${uptodate}`);
+  console.log(`  需要补全：${todo.length}`);
+  console.log('');
+
+  // 4. 没有需要补的：直接退出
   if (todo.length === 0) {
-    console.log(`✔ 全部已到 ${target}，无需补全`);
+    if (serverLast !== null && serverLast <= (maxLocal ?? 0)) {
+      console.log('='.repeat(70));
+      console.log('⏸ 主站还没有新数据，本次无需补全');
+      console.log(`   主站最新交易日：${serverLast}`);
+      console.log(`   本地最新交易日：${maxLocal}`);
+      console.log('');
+      console.log('   可能原因：');
+      console.log('     · 今天还没开盘（主站只有占位 bar）');
+      console.log('     · 收盘后通达信还没同步到主站');
+      console.log('');
+      console.log('   建议：交易日的 15:10 之后再跑本工具');
+      console.log('='.repeat(70));
+    } else {
+      console.log(`✔ 全部已到 ${effectiveTarget}，无需补全`);
+    }
     return;
   }
 
@@ -409,6 +532,11 @@ async function main() {
 
     for (let attempt = 1; attempt <= MAX_RETRY; attempt += 1) {
       try {
+        // 每只股票前先确认连接可用（断线后自动重连）
+        //   否则会连锁报「Cannot call write after a stream was destroyed」
+        if (!(await ensureConnected(client, stats.ok > 0 && stats.fail === 0))) {
+          throw new Error('无法连接主站（网络中断）');
+        }
         const marketId = MARKETS.find((m) => m.key === t.market).id;
         const bars = await client.fetchBars(marketId, t.code, {
           category: PERIOD.MIN5, count: opt.fetchCount,
@@ -416,7 +544,11 @@ async function main() {
         if (!bars || bars.length === 0) {
           throw new Error('主站返回空（可能网络中断）');
         }
-        const serverRecords = bars.map(fromServerBar);
+        // 过滤掉开盘前的占位 bar（成交量为 0）
+        const serverRecords = bars.map(fromServerBar).filter((r) => r !== null);
+        if (serverRecords.length === 0) {
+          throw new Error('主站只返回空占位数据（未开盘？）');
+        }
 
         const local = readLc5Records(t.file);
         const { merged, added, updated } = mergeRecords(local, serverRecords);
@@ -480,6 +612,13 @@ async function main() {
         }
         // 校验失败：不重试
         if (/校验失败/.test(msg)) break;
+        // 连接类错误：立刻重建连接后重试（不等退避）
+        //   「Cannot call write after a stream was destroyed」是 socket 已死的典型表现
+        if (/stream was destroyed|socket|ECONN|EPIPE|reset|timeout|ALL_HOSTS|无法连接/i.test(msg)) {
+          try { client.destroy(); } catch { /* 忽略 */ }
+          await ensureConnected(client, true);
+          continue;   // 直接进入下一轮 attempt，不再等待
+        }
         if (attempt < MAX_RETRY) {
           await new Promise((r) => setTimeout(r, 2000 * attempt));
         }

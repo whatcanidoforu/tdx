@@ -76,7 +76,7 @@ export function mergeDailyBars(local, tail) {
 export const MA20_PERIOD = 20;
 
 export function buildDailyIndicators(bars) {
-  if (bars.length === 0) return { dates: [], hj10: [], macd: [], ma20: [], close: [], high: [] };
+  if (bars.length === 0) return { dates: [], hj10: [], macd: [], ma20: [], close: [], high: [], open: [] };
   const hj = computeHJ(bars);
   const { macd } = computeMacd(bars.map((bar) => bar.close));
   // 20 日均线（收盘价简单移动平均）
@@ -95,6 +95,8 @@ export function buildDailyIndicators(bars) {
     ma20,
     close: closes,
     high: bars.map((bar) => bar.high),
+    // 开盘价：用于校正「5 分钟首根 open 被填充成昨收」的问题，见 fixDayOpenFromDaily
+    open: bars.map((bar) => bar.open),
   };
 }
 
@@ -288,8 +290,67 @@ export function attachDailyContext(hits, tdxHome, options = {}) {
     hit.ma20 = compareMa20(daily, buyDate);
     // 连涨天数（实证：预测日内回落的最强因子）
     hit.upDays = countUpDays(daily, buyDate).days;
+    // 用日线开盘价校正「T日开盘价 / 信号距开盘%」
+    fixDayOpenFromDaily(hit, daily, buyDate);
   }
   return hits;
+}
+
+/**
+ * 用日线的开盘价校正 hit.perf 里的开盘价与「信号距开盘%」。
+ *
+ * ============================================================
+ * 为什么需要
+ * ============================================================
+ * backtestSignal 里的 dayOpen() 取的是「当日第一根 5 分钟 K 线的 open」。
+ * 但 TDX 在开盘瞬间无成交时（一字板、停牌复牌、低流动性北交所股），
+ * 会用**昨收**填充该 bar 的 open，导致算出的开盘价是错的。
+ *
+ * 实测 2024-11 ~ 2026-12 共 270 万个股票日里，有 12 天出现这种填充，
+ * 偏差最大 4.73%（sh603559 2024-12-27：5分钟 7.850 / 日线 8.240）。
+ * 这些错误会传导到「信号距开盘%」、「追高」标记、--max-signal-open 过滤。
+ *
+ * 日线文件里的 open 是权威的集合竞价价，用它覆盖。
+ *
+ * ============================================================
+ * 安全边界
+ * ============================================================
+ * 只在偏差 < 20% 时覆盖。超过 20% 说明 5 分钟与日线可能是不同的复权基准，
+ * 此时静默覆盖反而会引入新错误，故保持原值并留痕到 perf.tOpen5min。
+ *
+ * @param {object} hit
+ * @param {object} daily loadDailyIndicators 的返回值（含 dates/open）
+ * @param {string} buyDate YYYYMMDD
+ */
+function fixDayOpenFromDaily(hit, daily, buyDate) {
+  const perf = hit.perf;
+  if (!perf || !daily || !Array.isArray(daily.dates) || !Array.isArray(daily.open)) return;
+
+  const index = findDailyIndex(daily.dates, buyDate);
+  if (index < 0) return;
+  // 只有日线确实包含「买入日当天」才可用（否则是回退到前一天的价格）
+  if (daily.dates[index] !== buyDate) return;
+
+  const dailyOpen = daily.open[index];
+  if (!(dailyOpen > 0)) return;
+
+  const buyPrice = perf.buyPrice;
+  const oldOpen = perf.tOpen;
+  if (!Number.isFinite(buyPrice)) return;
+
+  // 偏差过大视为复权基准不一致，不覆盖
+  if (Number.isFinite(oldOpen) && oldOpen > 0) {
+    const diff = Math.abs(oldOpen - dailyOpen) / dailyOpen;
+    if (diff >= 0.2) {
+      perf.tOpen5min = Number(oldOpen.toFixed(3));
+      return;
+    }
+  }
+
+  perf.tOpen = dailyOpen;
+  perf.signalFromOpen = Number((((buyPrice - dailyOpen) / dailyOpen) * 100).toFixed(2));
+  // 留痕：原来的 5 分钟开盘价（用于排查）
+  if (Number.isFinite(oldOpen)) perf.tOpen5min = Number(oldOpen.toFixed(3));
 }
 
 /**
