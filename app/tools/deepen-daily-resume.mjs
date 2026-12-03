@@ -164,7 +164,7 @@ function encodeDayRecords(records) {
     buf.writeUInt32LE(Math.round(r.low * 100), off + 12);
     buf.writeUInt32LE(Math.round(r.close * 100), off + 16);
     buf.writeFloatLE(r.amount ?? 0, off + 20);
-    buf.writeUInt32LE(r.volume ?? 0, off + 24);
+    buf.writeUInt32LE(encodeVolume(r.volume), off + 24);
   }
   return buf;
 }
@@ -183,13 +183,35 @@ function firstDateOf(file) {
 
 /* ---------------------------------------------------------- 工具 */
 
+/**
+ * 把成交量规整成 .day 能存的值（uint32 上限 4,294,967,295）。
+ *
+ * A 股大盘股单日成交量会超过该上限（实测最大 60 亿股）。
+ * 通达信的处理是超过上限时改存「手」（÷100）。
+ * 实测 sz000725：主站 6,011,059,200 → 本地 60,110,592 = floor(/100)。
+ * 不照做会让 writeUInt32LE 抛 out of range，整只股票写入失败。
+ *
+ * @param {number} volume
+ * @returns {number}
+ */
+function encodeVolume(volume) {
+  let v = Number(volume);
+  if (!Number.isFinite(v) || v < 0) return 0;
+  v = Math.round(v);
+  return v > 4294967295 ? Math.floor(v / 100) : v;
+}
+
 /** 主站 bar → 记录，过滤空占位 */
 function fromServerBar(bar) {
   const date = Number(String(bar.date).replace(/-/g, ''));
   const volume = bar.volume ?? 0;
   const amount = bar.amount ?? 0;
   if (!(volume > 0) && !(amount > 0)) return null;
-  return { date, open: bar.open, high: bar.high, low: bar.low, close: bar.close, amount, volume };
+  return {
+    date, open: bar.open, high: bar.high, low: bar.low, close: bar.close,
+    amount,
+    volume: encodeVolume(volume),
+  };
 }
 
 /** 合并（服务端优先，按日期去重） */

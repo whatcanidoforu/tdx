@@ -136,6 +136,32 @@ function todayCompact(now = new Date()) {
 }
 
 /**
+ * 把成交量规整成 .day 能存的值。
+ *
+ * .day 里 volume 是 uint32（上限 4,294,967,295）。
+ * 但 A 股有些大盘股单日成交量会超过这个上限（实测最大 60 亿股）。
+ * 通达信自己的处理方式是：超过上限时改存「手」（除以 100）。
+ *
+ * 实测证据（sz000725 京东方A）：
+ *   主站 6,011,059,200 → 本地 60,110,592
+ *   主站 4,308,875,776 → 本地 43,088,757
+ *   主站 5,137,724,928 → 本地 51,377,249
+ * 全部等于 floor(volume / 100)。
+ *
+ * 必须照做，否则 buf.writeUInt32LE 会抛
+ * 「The value of "value" is out of range」导致整只股票写入失败。
+ *
+ * @param {number} volume
+ * @returns {number}
+ */
+function encodeVolume(volume) {
+  let v = Number(volume);
+  if (!Number.isFinite(v) || v < 0) return 0;
+  v = Math.round(v);
+  return v > 4294967295 ? Math.floor(v / 100) : v;
+}
+
+/**
  * 读取 .day 全部记录。
  * @param {string} file
  */
@@ -176,7 +202,7 @@ function encodeDayRecords(records) {
     buf.writeUInt32LE(Math.round(r.low * 100), off + 12);
     buf.writeUInt32LE(Math.round(r.close * 100), off + 16);
     buf.writeFloatLE(r.amount ?? 0, off + 20);
-    buf.writeUInt32LE(r.volume ?? 0, off + 24);
+    buf.writeUInt32LE(encodeVolume(r.volume), off + 24);
   }
   return buf;
 }
@@ -217,7 +243,9 @@ function fromServerBar(bar) {
   return {
     date,
     open: bar.open, high: bar.high, low: bar.low, close: bar.close,
-    amount, volume,
+    amount,
+    // 在入口就按 .day 的编码规则归一，这样与本地记录比较时不会误判「有变化」
+    volume: encodeVolume(volume),
   };
 }
 
@@ -468,7 +496,9 @@ async function main() {
             note: 'server-not-newer', at: new Date().toISOString(),
           };
           stats.skip += 1;
-          if (!opt.quiet) console.log(`${prog} ${t.symbol} ○ 主站也没更新（${newLast}）`);
+          if (!opt.quiet) {
+            console.log(`${prog} ${t.symbol} ○ 主站也无新数据（最后 ${newLast}，可能停牌）`);
+          }
           success = true;
           break;
         }
