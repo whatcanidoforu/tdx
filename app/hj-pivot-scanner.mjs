@@ -52,6 +52,47 @@ import { getHeapStatistics } from 'node:v8';
 /** ETF 默认流动性门槛：近 20 期平均成交额 1000 万元。 */
 const DEFAULT_ETF_MIN_AMOUNT = 1000 * 1e4;
 
+/**
+ * 把某一交易日的分钟 K 线聚合成「当日 bar」。
+ *
+ * 为什么需要：主站的「当日日线 bar」可能是几小时前的盘中快照。
+ * 实测 sz300488 2026-12-04：15:01 扫描时主站返回的当日日线 bar 是
+ * 上午 10:46 的状态（H=35.37 L=32.73 C≈33.37），真实收盘是 32.80。
+ * 用它算出的日线 MACD 柱在「上升」→ 通过日线过滤；
+ * 用真实收盘算却在「缩小」→ 被剔除。
+ * 于是出现「盘中有信号、收盘后消失」。
+ *
+ * 5 分钟 K 线是自己聚合的、与信号同源，用它算当日日线 bar 才自洽。
+ *
+ * @param {object[]} bars 分钟 K 线（已按周期聚合，date 为 'YYYYMMDD' 字符串）
+ * @param {string} date 目标日期
+ * @returns {{date:string, open:number, high:number, low:number, close:number, amount:number, volume:number}|null}
+ */
+function aggregateDayBar(bars, date) {
+  if (!date) return null;
+  const target = String(date);
+  let open = null;
+  let high = -Infinity;
+  let low = Infinity;
+  let close = null;
+  let amount = 0;
+  let volume = 0;
+  let count = 0;
+  for (const b of bars) {
+    if (String(b.date) !== target) continue;
+    if (open === null) open = b.open;
+    if (b.high > high) high = b.high;
+    if (b.low < low) low = b.low;
+    close = b.close;
+    amount += b.amount ?? 0;
+    volume += b.volume ?? 0;
+    count += 1;
+  }
+  if (count === 0) return null;
+  if (!(open > 0 && high > 0 && low > 0 && close > 0)) return null;
+  return { date: target, open, high, low, close, amount, volume };
+}
+
 /** 默认通达信目录。 */
 const DEFAULT_TDX_HOME = 'D:\\MyTools\\new_tdx';
 
@@ -736,6 +777,8 @@ export async function scan(options) {
             ?? match.chain[match.chain.length - 1].turn.datetime,
           reason: result.reason,
           perf,
+          // 当日日线 bar 由 5 分钟聚合，避免主站日线快照滞后导致过滤结论翻转
+          dayBar: aggregateDayBar(bars, perf?.buyDate),
         });
       }
     }
@@ -921,6 +964,8 @@ export async function scan(options) {
             ?? match.chain[match.chain.length - 1].turn.datetime,
           reason: result.reason,
           perf,
+          // 当日日线 bar 由 5 分钟聚合，避免主站日线快照滞后导致过滤结论翻转
+          dayBar: aggregateDayBar(bars, perf?.buyDate),
         });
       }
     }

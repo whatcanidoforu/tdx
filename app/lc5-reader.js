@@ -213,14 +213,106 @@ export function readLc5Range(file, startDate, endDate, warmupRecords = 0, forwar
 }
 
 /**
- * 把 5 分钟线聚合为任意更高周期（按自然日分组，每 N 根合并成 1 根）。
+ * 各周期在交易日内的标准「结束时刻」（分钟数，从 0:00 起算）。
+ * 用于把 5 分钟 K 线归入固定时间槽。
+ */
+const SLOT_ENDS = {
+  1: [575, 580, 585, 590, 595, 600, 605, 610, 615, 620, 625, 630, 635, 640, 645,
+    650, 655, 660, 665, 670, 675, 680, 685, 690,
+    780, 785, 790, 795, 800, 805, 810, 815, 820, 825, 830, 835, 840, 845, 850,
+    855, 860, 865, 870, 875, 880, 885, 890, 895, 900],
+  3: [585, 600, 615, 630, 645, 660, 675, 690, 795, 810, 825, 840, 855, 870, 885, 900],
+  6: [600, 630, 660, 690, 810, 840, 870, 900],
+  12: [630, 690, 840, 900],
+  24: [690, 900],
+};
+
+/**
+ * 把 5 分钟 K 线聚合为任意更高周期。
+ *
+ * ============================================================
+ * 为什么按「时间槽」而不是「每 N 根」
+ * ============================================================
+ * 老实现是「同一自然日内，每 N 根合成 1 根」。一旦某天缺一根 5 分钟数据
+ * （实测很常见：bj920634 的 2026-12-03、12-04 只有 47 根），
+ * 缺失点之后的所有分组都会整体前移一根，时间标签与实际内容错位。
+ *
+ * 后果：本地聚合出的 15 分钟时间戳与主站对不上，
+ * hybrid 模式合并时会被当成不同 K 线，序列凭空变长
+ * （实测 bj920634：本地 8078 根 → 混合 8091 根，导致信号有无相反）。
+ *
+ * 改为按固定时间槽归并：某槽只有 2 根就用 2 根合成（O=首、H=max、L=min、C=末），
+ * 槽位永远对齐，缺数据既不会错位也不会污染相邻槽。
  *
  * @param {object[]} bars5
- * @param {number} groupSize 合并根数：1=5分钟，3=15分钟，6=30分钟
+ * @param {number} groupSize 合并根数：1=5分钟，3=15分钟，6=30分钟，12=60分钟，24=120分钟
  * @returns {{date: string, time: string, open: number, high: number, low: number, close: number, amount: number, volume: number}[]}
  */
 export function mergeBars(bars5, groupSize = 3) {
   const size = Math.max(1, Math.floor(groupSize));
+  const slotEnds = SLOT_ENDS[size];
+  // 没有预定义槽位就退化为「每 N 根」（仅用于非常规周期）
+  if (!slotEnds) return mergeBarsByCount(bars5, size);
+
+  // (日期, 槽位下标) → 该槽内的 5 分钟 K 线
+  const slots = new Map();
+  for (const bar of bars5) {
+    const date = `${bar.year}${String(bar.month).padStart(2, '0')}${String(bar.day).padStart(2, '0')}`;
+    const minutes = bar.hour * 60 + bar.minute;
+    // 找第一个 >= 该 K 线结束时刻的槽
+    let slot = -1;
+    for (let i = 0; i < slotEnds.length; i += 1) {
+      if (slotEnds[i] >= minutes) { slot = i; break; }
+    }
+    if (slot < 0) continue;   // 超出交易时段（脏数据）直接丢弃
+    const key = `${date}#${slot}`;
+    let group = slots.get(key);
+    if (!group) { group = []; slots.set(key, group); }
+    group.push(bar);
+  }
+
+  const out = [];
+  for (const [key, group] of slots) {
+    const hash = key.indexOf('#');
+    const date = key.slice(0, hash);
+    const slot = Number(key.slice(hash + 1));
+    const first = group[0];
+    const last = group[group.length - 1];
+    let high = first.high;
+    let low = first.low;
+    let amount = 0;
+    let volume = 0;
+    for (const item of group) {
+      if (item.high > high) high = item.high;
+      if (item.low < low) low = item.low;
+      amount += item.amount;
+      volume += item.volume;
+    }
+    const end = slotEnds[slot];
+    out.push({
+      date,
+      time: `${String(Math.floor(end / 60)).padStart(2, '0')}:${String(end % 60).padStart(2, '0')}`,
+      open: first.open,
+      high,
+      low,
+      close: last.close,
+      amount,
+      volume,
+    });
+  }
+  // 按日期 + 时间排序（Map 插入顺序取决于原始顺序，这里显式排一次）
+  return out.sort((a, b) => (a.date === b.date
+    ? a.time.localeCompare(b.time)
+    : a.date.localeCompare(b.date)));
+}
+
+/**
+ * 退化路径：按「每 N 根」聚合（用于没有预定义时间槽的周期）。
+ *
+ * @param {object[]} bars5
+ * @param {number} size
+ */
+function mergeBarsByCount(bars5, size) {
   const byDay = new Map();
   for (const bar of bars5) {
     const key = `${bar.year}${String(bar.month).padStart(2, '0')}${String(bar.day).padStart(2, '0')}`;

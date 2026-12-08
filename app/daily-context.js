@@ -109,19 +109,57 @@ export function buildDailyIndicators(bars) {
  * @param {object[]|null} [tailBars] 主站补丁（合并后重算，保证含当天）
  * @returns {{dates: string[], hj10: number[], macd: number[]}}
  */
-export function loadDailyIndicators(tdxHome, market, code, tailBars = null) {
+/**
+ * 读取某只股票的日线指标（HJ10 + MACD柱）。
+ *
+ * @param {string} tdxHome
+ * @param {string} market
+ * @param {string} code
+ * @param {object[]|null} [tailBars] 主站补丁（合并后重算，保证含当天）
+ * @param {object|null} [tDayBar] 当日 bar 的权威值（由 5 分钟聚合得到）
+ *   为什么需要：主站的「当日日线 bar」可能是几小时前的盘中快照。
+ *   实测 sz300488 2026-12-04：15:01 扫描时主站给的当日 bar 是
+ *   上午 10:46 的状态（H=35.37 L=32.73 C≈33.37），而当天真实收盘是 32.80。
+ *   用那个旧快照算出的 MACD 柱在「上升」，收盘后实际在「缩小」，
+ *   导致盘中有信号、收盘后消失。
+ *   5 分钟数据是自己聚合的、和信号同源，用它覆盖当日日线 bar 才是自洽的。
+ * @returns {{dates: string[], hj10: number[], macd: number[], ma20: (number|null)[],
+ *   close: number[], high: number[], open: number[]}}
+ */
+export function loadDailyIndicators(tdxHome, market, code, tailBars = null, tDayBar = null) {
   const key = `${market}${code}`;
 
-  if (!tailBars || tailBars.length === 0) {
+  // 无补丁且无需覆盖当日 bar：走缓存
+  if ((!tailBars || tailBars.length === 0) && !tDayBar) {
     if (indicatorCache.has(key)) return indicatorCache.get(key);
     const result = buildDailyIndicators(loadDailyBars(tdxHome, market, code));
     indicatorCache.set(key, result);
     return result;
   }
 
-  // 有补丁：合并后重算（不写缓存，因为补丁内容每次可能不同）
   const local = loadDailyBars(tdxHome, market, code);
-  return buildDailyIndicators(mergeDailyBars(local, tailBars));
+  let merged = tailBars && tailBars.length > 0 ? mergeDailyBars(local, tailBars) : local;
+
+  // 用 5 分钟聚合出的当日 bar 覆盖（同源、自洽）
+  if (tDayBar) {
+    const target = Number(String(tDayBar.date).replace(/-/g, ''));
+    const patched = merged.slice();
+    const i = patched.findIndex((b) => Number(b.date) === target);
+    const bar = {
+      date: target,
+      open: tDayBar.open,
+      high: tDayBar.high,
+      low: tDayBar.low,
+      close: tDayBar.close,
+      amount: tDayBar.amount ?? 0,
+      volume: tDayBar.volume ?? 0,
+    };
+    if (i >= 0) patched[i] = { ...patched[i], ...bar };
+    else patched.push(bar);
+    merged = patched.sort((a, b) => Number(a.date) - Number(b.date));
+  }
+
+  return buildDailyIndicators(merged);
 }
 
 /** 兼容旧名。 */
@@ -282,7 +320,8 @@ export function attachDailyContext(hits, tdxHome, options = {}) {
     }
     const symbol = `${hit.market}${hit.code}`;
     const tail = tails ? tails.get(symbol) : null;
-    const daily = loadDailyIndicators(tdxHome, hit.market, hit.code, tail);
+    // hit.dayBar：由 5 分钟聚合出的当日 bar（优先于主站的日线快照，见 loadDailyIndicators 注释）
+    const daily = loadDailyIndicators(tdxHome, hit.market, hit.code, tail, hit.dayBar ?? null);
     const info = countDailyDecline(daily, buyDate);
     hit.dailyDecline = info.days;
     hit.dailyHj10 = info.hj10;

@@ -334,13 +334,30 @@ export function attachMultiPeriodState(hits, options) {
         indDay = dayBars.length >= 60 ? calcIndicators(dayBars) : null;
       }
       if (indDay) {
-        const di = dayBars.findIndex((b) => Number(b.date) === dateNum);
+        // 若命中带了「由 5 分钟聚合出的当日 bar」，用它覆盖日线当日 bar 再算状态。
+        // 原因同 daily-context：主站的当日日线可能是几小时前的盘中快照，
+        // 会让「日线HJ10态/日线MACD态」与最终收盘不一致。
+        let useBars = dayBars;
+        let useInd = indDay;
+        const db = hit.dayBar;
+        if (db && Number(String(db.date).replace(/-/g, '')) === dateNum) {
+          const patched = dayBars.slice();
+          const bi = patched.findIndex((b) => Number(b.date) === dateNum);
+          if (bi >= 0) {
+            patched[bi] = {
+              ...patched[bi],
+              open: db.open, high: db.high, low: db.low, close: db.close,
+            };
+            useBars = patched;
+            useInd = calcIndicators(patched);
+          }
+        }
+        const di = useBars.findIndex((b) => Number(b.date) === dateNum);
         if (di >= 2) {
-          state.Day = judgeState(indDay.hj10[di - 2], indDay.hj10[di - 1], indDay.hj10[di]);
-          stateMacd.Day = judgeState(indDay.macd[di - 2], indDay.macd[di - 1], indDay.macd[di]);
+          state.Day = judgeState(useInd.hj10[di - 2], useInd.hj10[di - 1], useInd.hj10[di]);
+          stateMacd.Day = judgeState(useInd.macd[di - 2], useInd.macd[di - 1], useInd.macd[di]);
         }
       }
-
       hit.multiState = { hj10: state, macd: stateMacd };
     }
   }
