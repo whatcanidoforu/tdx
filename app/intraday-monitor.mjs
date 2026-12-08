@@ -72,8 +72,8 @@ const SCAN_ARGS = Object.freeze([
   // 日线筛选：false=只留「不下降/不缩小」的信号。
   // 想取消筛选，启动时加 --daily-hj10-down=null / --no-daily-filter，
   // 命令行透传的参数排在 SCAN_ARGS 之后，会覆盖这里的默认值。
-  '--daily-hj10-down=false',
-  '--daily-macd-down=false',
+  '--daily-hj10-down=null', // false true null
+  '--daily-macd-down=null', // false true null
   '--stream',
   '--sort=score',
 ]);
