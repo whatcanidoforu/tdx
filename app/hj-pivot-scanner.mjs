@@ -49,8 +49,34 @@ import { fetchBarsHybrid } from './hybrid-source.js';
 import { formatStamp } from './time-format.js';
 import { getHeapStatistics } from 'node:v8';
 
-/** ETF 默认流动性门槛：近 20 期平均成交额 1000 万元。 */
-const DEFAULT_ETF_MIN_AMOUNT = 1000 * 1e4;
+/** ETF 默认流动性门槛：近 20 期平均成交额 10 万元。 */
+const DEFAULT_ETF_MIN_AMOUNT = 10 * 1e4;
+/** 可转债默认流动性门槛：10 万元（转债成交额普遍远低于股票）。 */
+const DEFAULT_BOND_MIN_AMOUNT = 10 * 1e4;
+/** 指数默认流动性门槛：10 万元（指数按成分股成交额统计，量级更大）。 */
+const DEFAULT_INDEX_MIN_AMOUNT = 10 * 1e4;
+
+/**
+ * 按标的类型取流动性门槛（单位：元）。
+ *
+ * 各类标的天差地别：股票日成交额动辄上亿，可转债常只有几十万，
+ * 指数则是成分股合计。用同一个门槛会把转债/指数全部滤掉或全部放行。
+ *
+ * 优先级：专用参数 > 通用 --min-amount > 内置默认值。
+ * 股票默认 0（不筛），保持历史行为不变。
+ *
+ * @param {string} kind SECURITY_KIND
+ * @param {object} options
+ * @returns {number}
+ */
+function minAmountFor(kind, options) {
+  if (kind === SECURITY_KIND.ETF) {
+    return options.etfMinAmount ?? options.minAmount ?? DEFAULT_ETF_MIN_AMOUNT;
+  }
+  if (kind === SECURITY_KIND.BOND) return options.bondMinAmount ?? DEFAULT_BOND_MIN_AMOUNT;
+  if (kind === SECURITY_KIND.INDEX) return options.indexMinAmount ?? DEFAULT_INDEX_MIN_AMOUNT;
+  return options.stockMinAmount ?? 0;
+}
 
 /**
  * 把某一交易日的分钟 K 线聚合成「当日 bar」。
@@ -137,6 +163,10 @@ const OPTION_ALIASES = new Map([
   ['tail-bars', 'tailBars'], ['read-tail', 'tailBars'],
   ['period', 'period'], ['p', 'period'],
   ['min-amount', 'minAmount'], ['liquidity', 'minAmount'],
+  ['min-amount-etf', 'etfMinAmount'], ['etf-min-amount', 'etfMinAmount'],
+  ['min-amount-bond', 'bondMinAmount'], ['bond-min-amount', 'bondMinAmount'],
+  ['min-amount-index', 'indexMinAmount'], ['index-min-amount', 'indexMinAmount'],
+  ['min-amount-stock', 'stockMinAmount'], ['stock-min-amount', 'stockMinAmount'],
   ['lookback', 'liquidityLookback'],
   ['concurrency', 'concurrency'], ['jobs', 'concurrency'],
   ['sort', 'sortBy'], ['order', 'sortBy'], ['sort-by', 'sortBy'],
@@ -153,6 +183,8 @@ const FLAG_ALIASES = new Map([
   ['live', 'live'],
   ['local', 'local'],
   ['include-etf', 'includeETF'], ['etf', 'includeETF'],
+  ['include-bond', 'includeBond'], ['bond', 'includeBond'], ['可转债', 'includeBond'],
+  ['include-index', 'includeIndex'], ['index', 'includeIndex'], ['指数', 'includeIndex'],
   ['strict-gap', 'strictGap'],
   ['stream', 'stream'], ['low-mem', 'stream'], ['流式', 'stream'],
   ['avoid-negative-state', 'avoidNegativeState'], ['avoid-bad-state', 'avoidNegativeState'],
@@ -162,6 +194,10 @@ const FLAG_ALIASES = new Map([
   ['no-multi-period', 'noMultiPeriod'],
   ['daily-hj10-down', 'dailyHj10Down'],
   ['daily-macd-down', 'dailyMacdDown'],
+  // 显式取消日线筛选（等价于 --daily-xxx-down=null）
+  ['no-daily-hj10', 'noDailyHj10'], ['no-day-hj10', 'noDailyHj10'],
+  ['no-daily-macd', 'noDailyMacd'], ['no-day-macd', 'noDailyMacd'],
+  ['no-daily-filter', 'noDailyFilter'], ['no-day-filter', 'noDailyFilter'],
   ['hybrid', 'hybrid'],
 ]);
 
@@ -182,7 +218,14 @@ export function parseArgs(argv) {
     source: 'hybrid',
     period: '15',
     includeETF: false,
+    includeBond: false,
+    includeIndex: false,
     minAmount: null,
+    // 分品种流动性门槛（null = 用内置默认值：ETF/转债/指数 10 万，股票 0）
+    etfMinAmount: null,
+    bondMinAmount: null,
+    indexMinAmount: null,
+    stockMinAmount: 0,
     liquidityLookback: 20,
     concurrency: 5,
     tailCount: 16,
@@ -257,6 +300,11 @@ export function parseArgs(argv) {
       case 'tailBars': options.tailBars = Number(value); break;
       case 'period': options.period = String(value).toLowerCase(); break;
       case 'minAmount': options.minAmount = Number(value) * 1e4; break;
+      // 分品种流动性门槛（单位：万元，与 --min-amount 一致）
+      case 'etfMinAmount': options.etfMinAmount = Number(value) * 1e4; break;
+      case 'bondMinAmount': options.bondMinAmount = Number(value) * 1e4; break;
+      case 'indexMinAmount': options.indexMinAmount = Number(value) * 1e4; break;
+      case 'stockMinAmount': options.stockMinAmount = Number(value) * 1e4; break;
       case 'liquidityLookback': options.liquidityLookback = Number(value); break;
       case 'concurrency': options.concurrency = Number(value); break;
       case 'sortBy': options.sortBy = String(value).trim().toLowerCase(); break;
@@ -288,17 +336,22 @@ export function parseArgs(argv) {
 
     // 开关型：支持两种写法
     //   --include-etf（等于 true）
-    //   --daily-hj10=true / --daily-hj10=false（显式赋值）
+    //   --daily-hj10=true / --daily-hj10=false / --daily-hj10=null（显式赋值）
     const flag = FLAG_ALIASES.get(name);
     if (flag) {
-      // 解析取值：不带 = 视为 true；带 = 则要求 true/false/1/0
+      // 解析取值：不带 = 视为 true；带 = 则要求 true/false/1/0，
+      // 或者 null/none/off/all/-（表示「不筛选」，仅对三态参数有意义）
       let enabled = true;
+      let isNull = false;
       if (equals >= 0) {
         const rawValue = body.slice(equals + 1).trim().toLowerCase();
         if (rawValue === 'true' || rawValue === '1' || rawValue === 'yes') enabled = true;
         else if (rawValue === 'false' || rawValue === '0' || rawValue === 'no') enabled = false;
-        else {
-          errors.push(`参数 --${name} 的取值只能是 true 或 false，收到: ${body.slice(equals + 1)}`);
+        else if (rawValue === 'null' || rawValue === 'none' || rawValue === 'off'
+          || rawValue === 'all' || rawValue === '-') {
+          isNull = true;
+        } else {
+          errors.push(`参数 --${name} 的取值只能是 true / false / null，收到: ${body.slice(equals + 1)}`);
           continue;
         }
       }
@@ -307,6 +360,8 @@ export function parseArgs(argv) {
       else if (flag === 'verbose') options.verbose = enabled;
       else if (flag === 'includeST') options.includeST = enabled;
       else if (flag === 'includeETF') options.includeETF = enabled;
+      else if (flag === 'includeBond') options.includeBond = enabled;
+      else if (flag === 'includeIndex') options.includeIndex = enabled;
       else if (flag === 'strictGap') options.strictGap = enabled;
       else if (flag === 'stream') options.stream = enabled;
       else if (flag === 'avoidNegativeState') options.avoidNegativeState = enabled;
@@ -314,8 +369,15 @@ export function parseArgs(argv) {
       else if (flag === 'require60Hj10Down') options.require60Hj10Down = enabled;
       else if (flag === 'require30MacdDown') options.require30MacdDown = enabled;
       else if (flag === 'noMultiPeriod') options.multiPeriod = !enabled;
-      else if (flag === 'dailyHj10Down') options.dailyHj10Down = enabled;
-      else if (flag === 'dailyMacdDown') options.dailyMacdDown = enabled;
+      else if (flag === 'dailyHj10Down') options.dailyHj10Down = isNull ? null : enabled;
+      else if (flag === 'dailyMacdDown') options.dailyMacdDown = isNull ? null : enabled;
+      // 显式取消开关：--no-daily-hj10 / --no-daily-macd
+      //   enabled=true 时清空该筛选；=false 时恢复默认（不改变）
+      else if (flag === 'noDailyHj10') { if (enabled) options.dailyHj10Down = null; }
+      else if (flag === 'noDailyMacd') { if (enabled) options.dailyMacdDown = null; }
+      else if (flag === 'noDailyFilter') {
+        if (enabled) { options.dailyHj10Down = null; options.dailyMacdDown = null; }
+      }
       // 以下三个是「唯一数据源」型开关：=false 表示关掉该项
       else if (flag === 'noDif') options.useDif = !enabled;
       else if (flag === 'live') { if (enabled) options.source = 'live'; else if (options.source === 'live') options.source = 'hybrid'; }
@@ -534,12 +596,16 @@ export function renderTable(hits, verbose = false) {
  */
 export function listKlineFiles(tdxHome, market, period, options = {}) {
   const includeETF = options.includeETF ?? false;
+  const includeBond = options.includeBond ?? false;
+  const includeIndex = options.includeIndex ?? false;
 
   /** 判断代码是否纳入。 */
   const accept = (code) => {
     const kind = classifySecurity(market, code);
     if (kind === SECURITY_KIND.STOCK) return true;
     if (kind === SECURITY_KIND.ETF) return includeETF;
+    if (kind === SECURITY_KIND.BOND) return includeBond;
+    if (kind === SECURITY_KIND.INDEX) return includeIndex;
     return false;
   };
 
@@ -672,11 +738,23 @@ export async function scan(options) {
     for (const market of options.markets) {
       candidates.push(...listKlineFiles(options.tdxHome, market, period, {
         includeETF: options.includeETF,
+        includeBond: options.includeBond,
+        includeIndex: options.includeIndex,
       }));
     }
     if (options.limit) candidates.splice(options.limit);
-    const etfCount = candidates.filter((c) => c.kind === SECURITY_KIND.ETF).length;
-    if (etfCount > 0) log(`  其中 ETF ${etfCount} 只（--include-etf）`);
+    for (const [kind, label] of [
+      [SECURITY_KIND.ETF, '--include-etf'],
+      [SECURITY_KIND.BOND, '--include-bond'],
+      [SECURITY_KIND.INDEX, '--include-index'],
+    ]) {
+      const n = candidates.filter((c) => c.kind === kind).length;
+      if (n > 0) {
+        const threshold = minAmountFor(kind, options);
+        log(`  其中 ${kindLabel(kind)} ${n} 只（${label}），流动性门槛 `
+          + `${threshold > 0 ? `${(threshold / 1e4).toFixed(0)} 万元` : '不筛'}`);
+      }
+    }
   }
 
   // 未指定范围 → 最近 30 个交易日
@@ -732,11 +810,9 @@ export async function scan(options) {
    */
   const scanOne = (candidate, bars) => {
     if (!bars || bars.length < 30) return { scanned: false, illiquid: false };
-    // 流动性过滤：ETF 默认过滤，股票只在显式指定 --min-amount 时过滤
+    // 流动性过滤：按标的类型取门槛（ETF/转债/指数有各自默认值，股票默认 0）
     const kind = candidate.kind ?? SECURITY_KIND.STOCK;
-    const minAmount = kind === SECURITY_KIND.ETF
-      ? (options.minAmount ?? DEFAULT_ETF_MIN_AMOUNT)
-      : (options.stockMinAmount ?? 0);
+    const minAmount = minAmountFor(kind, options);
     if (minAmount > 0) {
       const liquidity = checkLiquidity(bars, minAmount, options.liquidityLookback ?? 20);
       if (!liquidity.pass) return { scanned: false, illiquid: true };
@@ -913,11 +989,9 @@ export async function scan(options) {
       skipped += 1;
       continue;
     }
-    // 流动性过滤：ETF 默认过滤，股票只在显式指定 --min-amount 时过滤
+    // 流动性过滤：按标的类型取门槛（ETF/转债/指数有各自默认值，股票默认 0）
     const kind = candidate.kind ?? SECURITY_KIND.STOCK;
-    const minAmount = kind === SECURITY_KIND.ETF
-      ? (options.minAmount ?? DEFAULT_ETF_MIN_AMOUNT)
-      : (options.stockMinAmount ?? 0);
+    const minAmount = minAmountFor(kind, options);
     if (minAmount > 0) {
       const liquidity = checkLiquidity(bars, minAmount, options.liquidityLookback ?? 20);
       if (!liquidity.pass) {
@@ -1776,8 +1850,15 @@ function printHelp() {
     '日线附加条件（默认都不过滤，仅筛选）:',
     '  --daily-hj10-down=true   只保留日线HJ10低于前一交易日的',
     '  --daily-hj10-down=false  只保留日线HJ10不低于前一交易日的（不传则不过滤）',
+    '  --daily-hj10-down=null   取消该筛选（也可写 none/off/all/-）',
     '  --daily-macd-down=true   只保留日线MACD柱小于前一交易日的',
     '  --daily-macd-down=false  只保留日线MACD柱不小于前一交易日的（不传则不过滤）',
+    '  --daily-macd-down=null   取消该筛选（也可写 none/off/all/-）',
+    '  --no-daily-hj10          取消日线HJ10筛选（等价于 --daily-hj10-down=null）',
+    '  --no-daily-macd          取消日线MACD筛选（等价于 --daily-macd-down=null）',
+    '  --no-daily-filter        两个都取消',
+    '                           后传的参数覆盖先传的，所以可以写',
+    '                           --daily-hj10-down=false ... --daily-hj10-down=null',
     '  --avoid-negative-state   剔除「日线HJ10或MACD = 上升减速」的信号',
     '                           实证：日线上升减速时持一天亏损率 47~54%',
     '                                 （基准 23.5%）。剔除后保留 73% 信号，',
@@ -1836,7 +1917,14 @@ function printHelp() {
     '  --market=sh,sz,bj    只扫指定市场（默认全部）',
     '  --include-st         包含 ST 股（默认排除）',
     '  --include-etf        包含 ETF（默认只扫股票，ETF 受流动性过滤）',
-    '  --min-amount=1000    ETF 流动性门槛：近20期平均成交额（万元，默认1000）',
+    '  --min-amount=1000    ETF 流动性门槛：近20期平均成交额（万元，默认10）',
+    '  --min-amount-etf=10    同上（ETF 专用，默认 10 万元）',
+    '  --min-amount-bond=10   可转债流动性门槛（默认 10 万元）',
+    '  --min-amount-index=10  指数流动性门槛（默认 10 万元）',
+    '  --min-amount-stock=0   股票流动性门槛（默认 0 = 不筛）',
+    '                       说明：股票/转债/指数的成交额量级差几十倍，',
+    '                       统一门槛会把转债全滤掉或全放行，所以分开设。',
+    '                       传 0 表示不筛。',
     '  --lookback=20        流动性统计取最近多少根',
     '  --tdx=<目录>         通达信目录（默认 D:\\MyTools\\new_tdx）',
     '  --out=<目录>         输出目录（默认 ./hj-pivot-scan）',

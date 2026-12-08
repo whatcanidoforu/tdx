@@ -69,6 +69,9 @@ const SCAN_ARGS = Object.freeze([
   '--rc=25',
   '--no-dif',
   '--period=15',
+  // 日线筛选：false=只留「不下降/不缩小」的信号。
+  // 想取消筛选，启动时加 --daily-hj10-down=null / --no-daily-filter，
+  // 命令行透传的参数排在 SCAN_ARGS 之后，会覆盖这里的默认值。
   '--daily-hj10-down=false',
   '--daily-macd-down=false',
   '--stream',
@@ -187,24 +190,41 @@ function saveState(state) {
 /* ------------------------------------------------------------ 扫描 */
 
 /**
+ * 拼出「调用扫描器」的完整参数表。
+ *
+ * 单独抽成函数，是为了让 --dry-run 打印的命令与真正执行的**完全一致**，
+ * 不会出现「打印一套、跑另一套」。
+ *
+ * @param {{tdxHome: string, dateDash: string, scanArgs?: string[], outDir: string}} options
+ * @returns {string[]}
+ */
+function buildScanArgs(options) {
+  return [
+    join(APP_DIR, 'hj-pivot-scanner.mjs'),
+    `--start=${options.dateDash}`,
+    `--end=${options.dateDash}`,
+    ...SCAN_ARGS,
+    // 命令行透传的参数放最后，这样能覆盖 SCAN_ARGS 里的默认值
+    //   例：--daily-hj10-down=null 取消默认的日线筛选
+    ...(options.scanArgs ?? []),
+    `--tdx=${options.tdxHome}`,
+    `--out=${options.outDir}`,
+  ];
+}
+
+/**
  * 调用扫描器，返回 { outDir, stdout }。
  *
  * 输出目录按【扫描日期】建（不是今天），否则用 --date 测历史日期时会
  * 读到别的日期的旧文件，导致「0 只命中」时误发上次结果。
  *
- * @param {{tdxHome: string, dateDash: string, dateCompact: string, log: Function}} options
+ * @param {{tdxHome: string, dateDash: string, dateCompact: string, log: Function,
+ *   scanArgs?: string[]}} options
  */
 function runScanner(options) {
   return new Promise((resolvePromise, rejectPromise) => {
     const outDir = join(OUT_DIR, options.dateCompact);
-    const args = [
-      join(APP_DIR, 'hj-pivot-scanner.mjs'),
-      `--start=${options.dateDash}`,
-      `--end=${options.dateDash}`,
-      ...SCAN_ARGS,
-      `--tdx=${options.tdxHome}`,
-      `--out=${outDir}`,
-    ];
+    const args = buildScanArgs({ ...options, outDir });
     const child = spawn(process.execPath, args, {
       cwd: APP_DIR,
       windowsHide: true,
@@ -479,6 +499,8 @@ async function runOnce(options) {
       dateDash,
       dateCompact,
       log,
+      // 命令行透传的扫描参数（会覆盖 SCAN_ARGS 的默认值）
+      scanArgs: options.scanArgs ?? [],
     });
   } catch (error) {
     log(`✘ 扫描失败：${error.message}`);
@@ -689,7 +711,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* ------------------------------------------------------------ 常驻调度 */
 
-function printBanner(times) {
+function printBanner(times, extraArgs = []) {
   console.log('══════════════════════════════════════════');
   console.log('  盘中监控 - HJ10 底背离定时扫描');
   console.log('══════════════════════════════════════════');
@@ -699,6 +721,9 @@ function printBanner(times) {
   console.log(`    ${times.slice(8).join('  ')}`);
   console.log('');
   console.log(`  扫描参数：${SCAN_ARGS.join(' ')}`);
+  if (extraArgs.length > 0) {
+    console.log(`  覆盖参数：${extraArgs.join(' ')}`);
+  }
   console.log('  日期范围：当天 ~ 当天');
   console.log('  推送目标：钉钉（xlsx 工作通知 + 群文字摘要）');
   console.log('');
@@ -718,7 +743,7 @@ async function runDaemon(options) {
   const times = options.times ?? config.times ?? [...DEFAULT_TIMES];
   const sorted = [...times].sort();
 
-  printBanner(sorted);
+  printBanner(sorted, options.scanArgs ?? []);
   log('✔ 监控已启动，程序会一直运行，请保持窗口开着（可最小化）');
 
   // 局域网服务：默认不启用（文件走钉钉工作通知，不需要本地下载）
@@ -773,6 +798,7 @@ async function runDaemon(options) {
             lanPort: lanServer?.port ?? config.lanServerPort ?? 8899,
             dateOverride: options.dateOverride,
             force: options.force,
+            scanArgs: options.scanArgs ?? [],
           });
         } catch (error) {
           log(`✘ 执行异常：${error.message}`);
@@ -838,16 +864,25 @@ function isMainModule() {
 }
 
 function parseCliArgs(argv) {
-  const options = { once: false, force: false, times: null, help: false };
+  const options = {
+    once: false, force: false, times: null, help: false, dryRun: false,
+    // 未识别的参数原样透传给扫描器，会拼在 SCAN_ARGS 之后（后者优先覆盖）
+    scanArgs: [],
+  };
   for (const arg of argv) {
     if (arg === '--once') options.once = true;
     else if (arg === '--force') options.force = true;
+    else if (arg === '--dry-run' || arg === '--print-args') options.dryRun = true;
     else if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg.startsWith('--date=')) options.dateOverride = arg.slice(7);
     else if (arg.startsWith('--times=')) {
       options.times = arg.slice(8).split(',').map((t) => t.trim()).filter(Boolean);
     } else if (arg.startsWith('--port=')) {
       options.port = Number(arg.slice(7));
+    } else if (arg.startsWith('--')) {
+      // 透传给 hj-pivot-scanner.mjs
+      //   例：--daily-hj10-down=null  取消默认的日线筛选
+      options.scanArgs.push(arg);
     }
   }
   return options;
@@ -863,6 +898,14 @@ function printHelp() {
     '  node intraday-monitor.mjs --once --force  忽略交易日限制强制跑',
     '  node intraday-monitor.mjs --times=09:46,10:01  自定义时点',
     '  node intraday-monitor.mjs --port=8899  局域网服务端口',
+    '',
+    '覆盖扫描参数（未识别的参数会透传给扫描器，并覆盖上面的默认值）：',
+    '  node intraday-monitor.mjs --once --daily-hj10-down=null',
+    '      取消「日线HJ10不下降」筛选',
+    '  node intraday-monitor.mjs --once --no-daily-filter',
+    '      同时取消日线 HJ10 与 MACD 两个筛选',
+    '  node intraday-monitor.mjs --once --min-drop=2 --rc=50',
+    '      追加其它扫描参数',
     '',
     `默认时点：${DEFAULT_TIMES.join(' ')}`,
     '',
@@ -882,6 +925,25 @@ async function main() {
   const config = loadConfig();
   if (cli.port) config.lanServerPort = cli.port;
 
+  // --dry-run：只打印最终会执行的扫描命令，不扫描、不推送
+  if (cli.dryRun) {
+    const now = new Date();
+    const trading = resolveTradingDate(now);
+    const dateDash = cli.dateOverride ?? trading.dateDash;
+    const args = buildScanArgs({
+      tdxHome: config.tdxHome ?? 'D:\\MyTools\\new_tdx',
+      dateDash,
+      scanArgs: cli.scanArgs,
+      outDir: join(OUT_DIR, dateDash.replace(/-/g, '')),
+    });
+    console.log(`扫描日期：${dateDash}`);
+    console.log(`透传参数：${cli.scanArgs.length > 0 ? cli.scanArgs.join(' ') : '（无）'}`);
+    console.log('');
+    console.log('最终执行的命令：');
+    console.log(`  "${process.execPath}" ${args.map((a) => (a.includes(' ') ? `"${a}"` : a)).join(' ')}`);
+    return;
+  }
+
   if (cli.once) {
     // 立刻执行一次：周末不拦截，而是自动用最近交易日
     await runOnce({
@@ -890,6 +952,7 @@ async function main() {
       lanPort: config.lanServerPort,
       dateOverride: cli.dateOverride,
       force: cli.force,
+      scanArgs: cli.scanArgs,
     });
     return;
   }
@@ -900,6 +963,7 @@ async function main() {
     times: cli.times,
     force: cli.force,
     dateOverride: cli.dateOverride,
+    scanArgs: cli.scanArgs,
   });
 }
 

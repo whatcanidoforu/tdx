@@ -14,7 +14,7 @@ echo.
 echo Press Ctrl+C to stop at any time - progress is saved automatically.
 echo.
 
-node --max-old-space-size=8192 tools\deepen-5min-resume.mjs --all-sh --all-sz --all-bj --resume --force
+node --max-old-space-size=8192 tools\deepen-5min-resume.mjs --all-sh --all-sz --all-bj --resume --force %*
 
 echo.
 echo Finished. Check status:

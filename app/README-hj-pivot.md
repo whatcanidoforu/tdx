@@ -567,9 +567,29 @@ node --max-old-space-size=7168 hj-pivot-scanner.mjs --start=2026-01-01 --end=202
 
 方案 A：稳健型（推荐）—— S1
 node --max-old-space-size=8192 hj-pivot-scanner.mjs --start=2026-01-01 --end=2026-11-28 --th=20 --md=1 --rc=25 --no-dif --period=15 --daily-hj10-down=false --daily-macd-down=false --stream --sort=score --avoid-negative-state --local --tail-bars=2400
+--min-drop=2 
 
 方案 B：激进型 —— S4（S级+剔除负面）
 方案 A 然后只看跌幅评级为 S 的（表格第 15 列）
+
+--include-bond     纳入可转债
+--include-index    纳入指数
+--include-etf      纳入 ETF（原有）
+
+
+
+参数与表格列的对应关系
+参数	作用的列	含义
+--min-drop=2	价格跌幅%	背离链首低点→末低点的收盘价跌幅 ≥ 2%
+--min-rise=5	HJ10抬高	整条链 HJ10 抬高总量 ≥ 5
+--max-signal-open=0	信号距开盘%	买入价相对当日开盘的涨幅 ≤ 0（即不追高）
+--min-up-days=1	连涨天数	连涨天数 ≥ 1
+--daily-hj10-down=false	日线HJ10_T1vsT2下降	日线 HJ10 不下降
+--daily-macd-down=false	日线MACD_T1vsT2缩小	日线 MACD 柱不缩小
+--avoid-negative-state	负面状态	剔除「日线升减」的信号
+--require-day-both-down	日线HJ10态 / 日线MACD态	要求两者都是「下降减速」
+--th=20	首HJ10 / 末HJ10	低点必须是 HJ10 < 20
+--rc=25	低点链结构	两低点之间 HJ10 反弹不超过 25
 ```
 
 ## 参数
