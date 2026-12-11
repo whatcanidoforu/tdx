@@ -79,6 +79,48 @@ function minAmountFor(kind, options) {
 }
 
 /**
+ * 把四个品种开关（三态）解析成「要不要扫」的布尔值。
+ *
+ * 规则：
+ *   · 某品种 = 'only' → 只扫该品种，股票和其它品种都不扫
+ *   · 某品种 = 'yes'  → 在股票基础上加上该品种
+ *   · 某品种 = 'no'   → 不扫（默认）
+ *   · 股票未显式指定（null）→ 只要有任一种类用了 'only' 就不扫股票，否则扫
+ *
+ * 例：
+ *   （不传）                                  → 只扫股票
+ *   --include-bond=yes                        → 股票 + 可转债
+ *   --include-bond=only                       → 只扫可转债
+ *   --include-bond=yes --include-etf=yes      → 股票 + 可转债 + ETF
+ *   --include-bond=only --include-etf=yes     → 可转债 + ETF（无股票）
+ *   --include-stock=no --include-bond=yes     → 同 only 的效果
+ *
+ * @param {object} options
+ * @returns {{stock: boolean, etf: boolean, bond: boolean, index: boolean}}
+ */
+export function resolveKinds(options) {
+  const etf = options.includeETF ?? 'no';
+  const bond = options.includeBond ?? 'no';
+  const index = options.includeIndex ?? 'no';
+  const stockMode = options.includeStock ?? null;
+
+  // --include-stock=only → 真的只要股票
+  if (stockMode === 'only') {
+    return { stock: true, etf: false, bond: false, index: false };
+  }
+
+  const on = (mode) => mode === 'yes' || mode === 'only';
+  const anyOtherOnly = [etf, bond, index].includes('only');
+
+  // 股票：显式 yes/no 优先；否则只要有 other 用了 only 就排除
+  const stock = stockMode === 'yes' ? true
+    : stockMode === 'no' ? false
+      : !anyOtherOnly;
+
+  return { stock, etf: on(etf), bond: on(bond), index: on(index) };
+}
+
+/**
  * 把某一交易日的分钟 K 线聚合成「当日 bar」。
  *
  * 为什么需要：主站的「当日日线 bar」可能是几小时前的盘中快照。
@@ -217,9 +259,11 @@ export function parseArgs(argv) {
     useDif: true,
     source: 'hybrid',
     period: '15',
-    includeETF: false,
-    includeBond: false,
-    includeIndex: false,
+    // 品种开关：三态 'no' | 'yes' | 'only'（默认只看股票）
+    includeStock: null,   // null = 自动：没有 other 用 only 时才含股票
+    includeETF: 'no',
+    includeBond: 'no',
+    includeIndex: 'no',
     minAmount: null,
     // 分品种流动性门槛（null = 用内置默认值：ETF/转债/指数 10 万，股票 0）
     etfMinAmount: null,
@@ -339,6 +383,26 @@ export function parseArgs(argv) {
     //   --daily-hj10=true / --daily-hj10=false / --daily-hj10=null（显式赋值）
     const flag = FLAG_ALIASES.get(name);
     if (flag) {
+      // ===== 品种开关：三态（no / yes / only）=====
+      //   --include-bond=no     不考虑可转债（默认）
+      //   --include-bond=yes    股票 + 可转债
+      //   --include-bond=only   只扫可转债（排除股票和其它品种）
+      // 不带 = 视为 yes（兼容旧写法 --include-bond）
+      if (flag === 'includeETF' || flag === 'includeBond'
+        || flag === 'includeIndex' || flag === 'includeStock') {
+        const raw = equals >= 0 ? body.slice(equals + 1).trim().toLowerCase() : 'yes';
+        let mode;
+        if (raw === 'yes' || raw === 'true' || raw === '1' || raw === 'on' || raw === '') mode = 'yes';
+        else if (raw === 'no' || raw === 'false' || raw === '0' || raw === 'off') mode = 'no';
+        else if (raw === 'only' || raw === 'just' || raw === '仅') mode = 'only';
+        else {
+          errors.push(`参数 --${name} 的取值只能是 no / yes / only，收到: ${body.slice(equals + 1)}`);
+          continue;
+        }
+        options[flag] = mode;
+        continue;
+      }
+
       // 解析取值：不带 = 视为 true；带 = 则要求 true/false/1/0，
       // 或者 null/none/off/all/-（表示「不筛选」，仅对三态参数有意义）
       let enabled = true;
@@ -359,9 +423,6 @@ export function parseArgs(argv) {
       if (flag === 'help') options.help = enabled;
       else if (flag === 'verbose') options.verbose = enabled;
       else if (flag === 'includeST') options.includeST = enabled;
-      else if (flag === 'includeETF') options.includeETF = enabled;
-      else if (flag === 'includeBond') options.includeBond = enabled;
-      else if (flag === 'includeIndex') options.includeIndex = enabled;
       else if (flag === 'strictGap') options.strictGap = enabled;
       else if (flag === 'stream') options.stream = enabled;
       else if (flag === 'avoidNegativeState') options.avoidNegativeState = enabled;
@@ -595,6 +656,7 @@ export function renderTable(hits, verbose = false) {
  * @param {{includeETF?: boolean}} [options] 是否包含 ETF
  */
 export function listKlineFiles(tdxHome, market, period, options = {}) {
+  const includeStock = options.includeStock ?? true;
   const includeETF = options.includeETF ?? false;
   const includeBond = options.includeBond ?? false;
   const includeIndex = options.includeIndex ?? false;
@@ -602,7 +664,7 @@ export function listKlineFiles(tdxHome, market, period, options = {}) {
   /** 判断代码是否纳入。 */
   const accept = (code) => {
     const kind = classifySecurity(market, code);
-    if (kind === SECURITY_KIND.STOCK) return true;
+    if (kind === SECURITY_KIND.STOCK) return includeStock;
     if (kind === SECURITY_KIND.ETF) return includeETF;
     if (kind === SECURITY_KIND.BOND) return includeBond;
     if (kind === SECURITY_KIND.INDEX) return includeIndex;
@@ -735,11 +797,21 @@ export async function scan(options) {
     candidates = [found];
     log(`  只扫描：${options.code}（${kindLabel(found.kind ?? SECURITY_KIND.STOCK)}）`);
   } else {
+    const kinds = resolveKinds(options);
+    // 只扫某些品种时提示一下，避免"怎么没结果"的困惑
+    if (!kinds.stock) {
+      const names = [kinds.bond && '可转债', kinds.etf && 'ETF', kinds.index && '指数'].filter(Boolean);
+      log(`  品种：仅 ${names.join(' + ') || '（空）'}（股票已排除）`);
+    } else if (kinds.bond || kinds.etf || kinds.index) {
+      const names = [kinds.bond && '可转债', kinds.etf && 'ETF', kinds.index && '指数'].filter(Boolean);
+      log(`  品种：股票 + ${names.join(' + ')}`);
+    }
     for (const market of options.markets) {
       candidates.push(...listKlineFiles(options.tdxHome, market, period, {
-        includeETF: options.includeETF,
-        includeBond: options.includeBond,
-        includeIndex: options.includeIndex,
+        includeStock: kinds.stock,
+        includeETF: kinds.etf,
+        includeBond: kinds.bond,
+        includeIndex: kinds.index,
       }));
     }
     if (options.limit) candidates.splice(options.limit);
@@ -1296,7 +1368,7 @@ export async function scan(options) {
   }
 
   const stockCount = new Set(hits.map((hit) => `${hit.market}${hit.code}`)).size;
-  log(`\n  符合条件：${hits.length} 条记录（${stockCount} 只股票）`);
+  log(`\n  符合条件：${hits.length} 条记录（${stockCount} 只标的）`);
   if (hasDailyFilter) {
     const conditions = [];
     if (options.dailyHj10Down !== null) {
@@ -1916,7 +1988,12 @@ function printHelp() {
     '  --min-drop=0         整链最小跌幅百分比（默认 0，调大更严格）',
     '  --market=sh,sz,bj    只扫指定市场（默认全部）',
     '  --include-st         包含 ST 股（默认排除）',
-    '  --include-etf        包含 ETF（默认只扫股票，ETF 受流动性过滤）',
+    '  --include-etf=no|yes|only      ETF：不扫（默认）/ 股票+ETF / 只扫 ETF',
+    '  --include-bond=no|yes|only     可转债：不扫（默认）/ 股票+转债 / 只扫转债',
+    '  --include-index=no|yes|only    指数：不扫（默认）/ 股票+指数 / 只扫指数',
+    '  --include-stock=no|yes|only    股票：默认扫；=no 排除；=only 只要股票',
+    '                       也可以简写成本身名字，如 --include-bond',
+    '                       （等价于 =yes）',
     '  --min-amount=1000    ETF 流动性门槛：近20期平均成交额（万元，默认10）',
     '  --min-amount-etf=10    同上（ETF 专用，默认 10 万元）',
     '  --min-amount-bond=10   可转债流动性门槛（默认 10 万元）',
