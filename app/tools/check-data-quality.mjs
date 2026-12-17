@@ -38,6 +38,8 @@
  */
 
 import fs from 'node:fs';
+import { splitKindArgs, makeAccept, describeKinds } from './kinds-filter.mjs';
+import { dayPriceDivisorOfFile } from '../security-type.js';
 import path from 'node:path';
 
 /* ---------------------------------------------------------- 常量 */
@@ -202,6 +204,7 @@ function readLc5(file) {
 
 /** 读 .day 全部记录。 */
 function readDay(file) {
+  const div = dayPriceDivisorOfFile(file);
   const buf = fs.readFileSync(file);
   const n = Math.floor(buf.length / RECORD_BYTES);
   const out = [];
@@ -211,10 +214,10 @@ function readDay(file) {
     if (date < 19900101 || date > 21001231) continue;
     out.push({
       date,
-      open: buf.readUInt32LE(off + 4) / 100,
-      high: buf.readUInt32LE(off + 8) / 100,
-      low: buf.readUInt32LE(off + 12) / 100,
-      close: buf.readUInt32LE(off + 16) / 100,
+      open: buf.readUInt32LE(off + 4) / div,
+      high: buf.readUInt32LE(off + 8) / div,
+      low: buf.readUInt32LE(off + 12) / div,
+      close: buf.readUInt32LE(off + 16) / div,
       amount: buf.readFloatLE(off + 20),
       volume: buf.readUInt32LE(off + 24),
     });
@@ -309,7 +312,13 @@ function validate5min(records, opt, limitRatio) {
     lastCloseOfDay = close;
 
     // ---- 8. 零成交量但价格有变动 ----
-    if (!(r.volume > 0) && !(r.amount > 0) && Math.abs(close - open) > 0.011) {
+    //
+    // 排除 15:00（分钟数 900）那根：A 股的收盘集合竞价（14:57~15:00）
+    // 成交量会被记到前一根或日线合计里，最后一根常常 V=0 但价格是竞价结果。
+    // 这是正常现象，不是脏数据。ETF 交易稀疏，命中率尤其高。
+    if (!(r.volume > 0) && !(r.amount > 0)
+      && r.minutes !== 900
+      && Math.abs(close - open) > 0.011) {
       push('ZERO-VOL', `${r.date} ${r.minutes} 成交量 0 但价格变动 O=${open} C=${close}`);
     }
   }
@@ -329,6 +338,10 @@ function crossValidate(rec5, recDay, opt) {
   const issues = [];
   if (rec5.length === 0 || recDay.length === 0) return issues;
 
+  // 5 分钟 (.lc5) 与日线 (.day) 现在都按真实价读取（分母差异已在 readDay 处理），
+  // 所以这里不需要任何倍数换算。
+  const scale = 1;
+
   // 按日聚合 5 分钟
   const agg = new Map();
   for (const r of rec5) {
@@ -337,13 +350,13 @@ function crossValidate(rec5, recDay, opt) {
     const cur = agg.get(r.date);
     if (!cur) {
       agg.set(r.date, {
-        open: r.open, high: r.high, low: r.low, close: r.close,
+        open: r.open * scale, high: r.high * scale, low: r.low * scale, close: r.close * scale,
         volume: r.volume, amount: r.amount, n: 1,
       });
     } else {
-      if (r.high > cur.high) cur.high = r.high;
-      if (r.low < cur.low) cur.low = r.low;
-      cur.close = r.close;
+      if (r.high * scale > cur.high) cur.high = r.high * scale;
+      if (r.low * scale < cur.low) cur.low = r.low * scale;
+      cur.close = r.close * scale;
       cur.volume += r.volume;
       cur.amount += r.amount;
       cur.n += 1;
@@ -386,7 +399,9 @@ function crossValidate(rec5, recDay, opt) {
 /* ---------------------------------------------------------- 主流程 */
 
 async function main() {
-  const opt = parseArgs(process.argv.slice(2));
+  const { rest: kindRest, modes: kindModes } = splitKindArgs(process.argv.slice(2));
+  const opt = parseArgs(kindRest);
+  const accept = makeAccept(kindModes);
   opt.checkSession = true;
 
   console.log('='.repeat(78));
@@ -394,6 +409,7 @@ async function main() {
   console.log('='.repeat(78));
   console.log(`目录：${opt.tdxHome}`);
   console.log(`市场：${opt.markets.join(',')}`);
+  console.log(`品种：${describeKinds(kindModes)}（指数主站 K 线接口不兼容，已排除）`);
   console.log(`周期：${opt.periods.join(' + ')}`);
   console.log(`交叉容差：${opt.threshold}%   跳变阈值：${opt.jump}%`);
   console.log('');
@@ -422,7 +438,9 @@ async function main() {
     for (const name of names) {
       if (!name.endsWith('.lc5')) continue;
       const code = name.slice(2, 8);
-      if (!/^\d{6}$/.test(code) || !def.re.test(code)) continue;
+      if (!/^\d{6}$/.test(code)) continue;
+      // 品种过滤：股票 + ETF（可转债/指数已排除，原因见 kinds-filter 注释）
+      if (!accept(mk, code)) continue;
       if (opt.codes && !opt.codes.has(code)) continue;
       targets.push({ code, file5: path.join(dir5, name), fileDay: path.join(dirDay, `${mk}${code}.day`) });
     }

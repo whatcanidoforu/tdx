@@ -77,17 +77,54 @@ export function isStockCode(market, code) {
 }
 
 /**
- * 价格还原倍数。
+ * 价格还原倍数（用于分钟线 .lc5）。
  *
- * ETF 的分钟线价格是真实价的 1/10（实测 sh510050: .day=29.65, .lc5=2.962）。
- * 股票、可转债、指数都是 1:1（实测 sh110076: .lc5=109.924 就是真实价；
- * sh000001: .lc5=3476.88 就是真实点位）。
+ * **各类标的的 .lc5 存的都是真实价**，不需要任何倍数：
+ *   实测 sh510050: .lc5=2.917 就是 2.917 元
+ *        sh110076: .lc5=109.924 就是 109.9 元（可转债）
+ *        sh000001: .lc5=3476.88 就是 3476.88 点（指数）
+ *
+ * 历史教训：这里曾返回 10（以为 ETF 分钟线是 1/10），
+ * 导致 ETF 的买入价显示成 28.7 而不是 2.87。
+ * 那个误判来自「日线 ÷100」的笔误 —— 见 dayPriceDivisor。
  *
  * @param {string} kind
- * @returns {number}
+ * @returns {number} 恒为 1
  */
 export function priceScale(kind) {
-  return kind === SECURITY_KIND.ETF ? 10 : 1;
+  return 1;
+}
+
+/**
+ * 日线 .day 里价格的存储分母。
+ *
+ * .day 把价格存成整数，但**不同品种的分母不同**（实测 2026-12-11）：
+ *
+ *   ETF      原始 2870 → 真实 2.870   → 分母 1000
+ *   ETF      原始  913 → 真实 0.913   → 分母 1000
+ *   股票     原始 1038 → 真实 10.38   → 分母 100
+ *   指数     原始 365322 → 真实 3653.22 → 分母 100
+ *
+ * 原因：ETF 报价到 3 位小数（0.001 元），用 100 会丢精度，所以通达信
+ * 对基金类用 1000。用错分母会让 ETF 价格差 10 倍。
+ *
+ * @param {string} kind
+ * @returns {number} 100 或 1000
+ */
+export function dayPriceDivisor(kind) {
+  return kind === SECURITY_KIND.ETF ? 1000 : 100;
+}
+
+/**
+ * 从 `sh510050.day` 这种文件名推断日线价格分母。
+ *
+ * @param {string} file 形如 `.../sh510050.day`
+ * @returns {number} 100 或 1000
+ */
+export function dayPriceDivisorOfFile(file) {
+  const m = /([a-z]{2})(\d{6})\.(?:day|lc5)$/i.exec(String(file ?? ''));
+  if (!m) return 100;
+  return dayPriceDivisor(classifySecurity(m[1].toLowerCase(), m[2]));
 }
 
 /**

@@ -203,6 +203,7 @@ const OPTION_ALIASES = new Map([
   ['limit', 'limit'],
   ['tail-count', 'tailCount'], ['tail', 'tailCount'],
   ['tail-bars', 'tailBars'], ['read-tail', 'tailBars'],
+  ['gap-probe', 'gapProbeCount'], ['probe-count', 'gapProbeCount'],
   ['period', 'period'], ['p', 'period'],
   ['min-amount', 'minAmount'], ['liquidity', 'minAmount'],
   ['min-amount-etf', 'etfMinAmount'], ['etf-min-amount', 'etfMinAmount'],
@@ -275,7 +276,11 @@ export function parseArgs(argv) {
     tailCount: 16,
     // 只读 .lc5 尾部 N 根原始记录（0 = 读全部）
     //   扫单日时只需尾部几千根，实测读取+扫描从 36ms 降到 2ms
+    //   hybrid 模式下同样生效（本地读尾部，再向主站补当天/缺口）
     tailBars: 0,
+    // 缺口探测时向主站请求多少根（默认 400 ≈ 25 天 15 分钟线）
+    //   盘中只看当天，不需要探测 25 天，传 80（≈5 天）可少传一半数据
+    gapProbeCount: 400,
     strictGap: false,
     // 流式模式：边读边扫，不把全量 K 线留在内存（25 个月历史必需）
     stream: false,
@@ -342,6 +347,7 @@ export function parseArgs(argv) {
       case 'limit': options.limit = Number(value); break;
       case 'tailCount': options.tailCount = Number(value); break;
       case 'tailBars': options.tailBars = Number(value); break;
+      case 'gapProbeCount': options.gapProbeCount = Number(value); break;
       case 'period': options.period = String(value).toLowerCase(); break;
       case 'minAmount': options.minAmount = Number(value) * 1e4; break;
       // 分品种流动性门槛（单位：万元，与 --min-amount 一致）
@@ -951,6 +957,11 @@ export async function scan(options) {
       tailCount: options.tailCount ?? Math.max(period.barsPerDay * 2, 16),
       category: period.tdxCategory,
       groupSize: period.source === 'day' ? null : period.groupSize,
+      // 本地只读尾部 N 根（盘中看最近几十天足够），再向主站补当天/缺口
+      localTailRecords: options.tailBars ?? 0,
+      localStartDate: options.startDate ?? null,
+      localEndDate: options.endDate ?? null,
+      gapProbeCount: options.gapProbeCount ?? 400,
       // 扫描历史区间时不需要今天之后的数据，避免把「今天」误判成缺口
       cutoffDate: options.endDate,
       log,
@@ -983,6 +994,10 @@ export async function scan(options) {
       tailCount: options.tailCount ?? Math.max(period.barsPerDay * 2, 16),
       category: period.tdxCategory,
       groupSize: period.source === 'day' ? null : period.groupSize,
+      localTailRecords: options.tailBars ?? 0,
+      localStartDate: options.startDate ?? null,
+      localEndDate: options.endDate ?? null,
+      gapProbeCount: options.gapProbeCount ?? 400,
       // 扫描历史区间时不需要今天之后的数据，避免把「今天」误判成缺口
       cutoffDate: options.endDate,
       log,
@@ -1970,8 +1985,11 @@ function printHelp() {
     '  --hybrid             本地历史 + 主站补当天（推荐，盘中用这个）',
     '  --local              只读本地 .lc5 文件（盘后，最快约 7 秒）',
     '  --live               全部从行情主站拉历史（约 85 秒）',
-    '  --jobs=5             并发连接数（配合 hybrid/live）',
+    '  --jobs=5             并发连接数（配合 hybrid/live；上限 = 主机数×2 = 12）',
+    '  --concurrency=12     同上（--jobs 的别名）；并发 10~12 实测最快',
     '  --tail=16            混合模式每只补多少根实时K线（默认16）',
+    '  --gap-probe=N        混合模式缺口探测向主站请求多少根（默认 400 ≈ 25 天）',
+    '                       注意：调小会改变结果（实测 80 时 111→112），不建议动',
     '  --tail-bars=N        只读扫描区间所需的数据（默认 0 = 读全部）',
     '                       含义：从 --start 日期【往前】多读 N 根 5 分钟K线做暖机',
     '                       读取范围 = (start 前 N 根) ~ (end 后自动多留 300 根)',
@@ -1981,7 +1999,7 @@ function printHelp() {
     '                            → 实际读取 2026-02-11 ~ 2026-06-03',
     '                       实测：扫 5 月区间 82 秒 → 53 秒，结果完全一致',
     '                       推荐 2400（≈50 个交易日，留足背离链回看余量）',
-    '                       注意：仅对 --local 生效，混合模式仍读全量',
+    '                       对 --local 与混合模式都生效（混合模式按日期锚定读本地尾部）',
     '  --stream             流式模式：边读边扫，不保留全量K线（省内存）',
     '                       扫描超过 6 个月历史时必须加，否则内存溢出',
     '  --min-rise=0         整链 HJ10 最小抬升量（默认 0，调大更严格）',
@@ -2003,6 +2021,9 @@ function printHelp() {
     '                       统一门槛会把转债全滤掉或全放行，所以分开设。',
     '                       传 0 表示不筛。',
     '  --lookback=20        流动性统计取最近多少根',
+    '  --sort=time          按买入时间倒序（默认，最新买点在最前）',
+    '  --sort=drop          按价格跌幅降序（跌幅越大越靠前）',
+    '  --sort=score         按综合评级（S/A/B，再按跌幅）',
     '  --tdx=<目录>         通达信目录（默认 D:\\MyTools\\new_tdx）',
     '  --out=<目录>         输出目录（默认 ./hj-pivot-scan）',
     '  --limit=N            只扫前 N 只（调试用）',

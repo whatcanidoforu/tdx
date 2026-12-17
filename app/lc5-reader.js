@@ -15,6 +15,7 @@
 
 import { closeSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { dayPriceDivisorOfFile } from './security-type.js';
 
 /** 每条记录字节数（5 分钟线）。 */
 const RECORD_BYTES = 32;
@@ -418,6 +419,8 @@ export function readDayFile(file) {
   const size = statSync(file).size;
   const count = Math.floor(size / RECORD_BYTES_DAY);
   if (count === 0) return [];
+  // 分母按品种：ETF 是 1000（报价 3 位小数），股票/指数是 100
+  const div = dayPriceDivisorOfFile(file);
   const buffer = Buffer.alloc(count * RECORD_BYTES_DAY);
   const fd = openSync(file, 'r');
   try {
@@ -432,10 +435,10 @@ export function readDayFile(file) {
     bars[index] = {
       date: String(dateInt),
       time: '15:00',
-      open: buffer.readUInt32LE(offset + 4) / 100,
-      high: buffer.readUInt32LE(offset + 8) / 100,
-      low: buffer.readUInt32LE(offset + 12) / 100,
-      close: buffer.readUInt32LE(offset + 16) / 100,
+      open: buffer.readUInt32LE(offset + 4) / div,
+      high: buffer.readUInt32LE(offset + 8) / div,
+      low: buffer.readUInt32LE(offset + 12) / div,
+      close: buffer.readUInt32LE(offset + 16) / div,
       amount: buffer.readFloatLE(offset + 20),
       volume: buffer.readUInt32LE(offset + 24),
     };

@@ -566,8 +566,11 @@ node --max-old-space-size=7168 hj-pivot-scanner.mjs --start=2026-01-01 --end=202
 
 
 方案 A：稳健型（推荐）—— S1
-node --max-old-space-size=8192 hj-pivot-scanner.mjs --start=2026-01-01 --end=2026-11-28 --th=20 --md=1 --rc=25 --no-dif --period=15 --daily-hj10-down=false --daily-macd-down=false --stream --sort=score --avoid-negative-state --local --tail-bars=2400
---min-drop=2 
+node --max-old-space-size=8192 hj-pivot-scanner.mjs --start=2026-01-01 --end=2026-11-28 --th=20 --md=1 --rc=25 --no-dif --period=15 --stream --sort=score --tail-bars=2400 --daily-hj10-down=null --daily-macd-down=null
+--daily-hj10-down=false --daily-macd-down=false
+--min-drop=2 --include-bond=yes --include-index=yes --include-etf=yes
+
+--avoid-negative-state --local 
 
 方案 B：激进型 —— S4（S级+剔除负面）
 方案 A 然后只看跌幅评级为 S 的（表格第 15 列）
@@ -575,6 +578,16 @@ node --max-old-space-size=8192 hj-pivot-scanner.mjs --start=2026-01-01 --end=202
 --include-bond     纳入可转债
 --include-index    纳入指数
 --include-etf      纳入 ETF（原有）
+
+.\启动盘中监控.bat --include-bond=yes --include-index=yes --include-etf=yes --min-drop=2
+.\测试推送.bat  --include-bond=yes --include-index=yes --include-etf=yes --min-drop=2
+.\启动盘中监控.bat --include-bond=yes --include-index=yes --include-etf=yes --min-drop=2
+
+
+.\补全5分钟数据.bat
+.\补全日线数据.bat
+.\修复5分钟缺口.bat
+
 
 
 

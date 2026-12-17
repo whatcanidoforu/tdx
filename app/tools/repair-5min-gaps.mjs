@@ -43,6 +43,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { splitKindArgs, makeAccept, describeKinds } from './kinds-filter.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, '..');
@@ -342,7 +343,12 @@ function repairGapDays(local, serverRecords, gapDates) {
   for (const key of afterMap.keys()) if (!before.has(key)) added += 1;
   for (const b of local) {
     const hit = afterMap.get(`${b.date}-${b.minutes}`);
-    if (hit && (hit.close !== b.close || hit.high !== b.high || hit.low !== b.low)) updated += 1;
+    // 价格取整到「厘」再比：float32 读出来是 10.420000076，主站是 10.42
+    if (hit && (Math.round(hit.close * 1000) !== Math.round(b.close * 1000)
+      || Math.round(hit.high * 1000) !== Math.round(b.high * 1000)
+      || Math.round(hit.low * 1000) !== Math.round(b.low * 1000))) {
+      updated += 1;
+    }
   }
 
   return { merged: out, replaced, unioned, added, updated };
@@ -387,13 +393,16 @@ async function ensureConnected(client, quiet = false) {
 /* ---------------------------------------------------------- 主流程 */
 
 async function main() {
-  const opt = parseArgs(process.argv.slice(2));
+  const { rest: kindRest, modes: kindModes } = splitKindArgs(process.argv.slice(2));
+  const opt = parseArgs(kindRest);
+  const accept = makeAccept(kindModes);
 
   console.log('='.repeat(70));
   console.log('修复 5 分钟数据的日内缺口');
   console.log('='.repeat(70));
   console.log(`模式：${opt.status ? '仅统计' : opt.dryRun ? '试运行（不写盘）' : '实际写入'}`);
   console.log(`市场：${opt.markets.join(',')}`);
+  console.log(`品种：${describeKinds(kindModes)}（指数主站 K 线接口不兼容，已排除）`);
   console.log(`范围：${opt.all ? '全部历史' : `最近 ${opt.days} 个交易日`}`);
   console.log('');
 
@@ -412,7 +421,9 @@ async function main() {
     for (const name of names) {
       if (!name.endsWith('.lc5')) continue;
       const code = name.slice(2, 8);
-      if (!/^\d{6}$/.test(code) || !def.re.test(code)) continue;
+      if (!/^\d{6}$/.test(code)) continue;
+      // 品种过滤：股票 + ETF（可转债/指数已排除，原因见 kinds-filter 注释）
+      if (!accept(mk, code)) continue;
       if (opt.codes && !opt.codes.has(code)) continue;
       const file = path.join(dir, name);
       let records;
@@ -523,7 +534,17 @@ async function main() {
         if (!bars || bars.length === 0) throw new Error('主站返回空');
 
         const serverRecords = bars.map(fromServerBar).filter((r) => r !== null);
-        if (serverRecords.length === 0) throw new Error('主站只返回空占位数据');
+        // 空占位：这类标的确实没有成交（从未交易/已退市 ETF 常见），
+        // 归为「无解」而不是「失败」——不是工具或网络的问题。
+        if (serverRecords.length === 0) {
+          stats.noFix += 1;
+          progress.items[s.symbol] = {
+            status: 'no-fix', gaps: s.gaps.length, note: 'server-placeholder-only',
+            at: new Date().toISOString(),
+          };
+          if (!opt.quiet) console.log(`${prog} ${s.symbol} ○ 主站只有空占位（无成交）`);
+          return true;
+        }
 
         // 只保留缺口日期范围内的主站记录
         const gapDates = new Set(s.gaps.map((g) => g.date));

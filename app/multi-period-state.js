@@ -40,6 +40,7 @@
  */
 
 import fs from 'node:fs';
+import { dayPriceDivisorOfFile } from './security-type.js';
 import path from 'node:path';
 
 const RECORD_BYTES = 32;
@@ -202,6 +203,8 @@ function decodeDayDate(v) {
  */
 export function readDayBars(tdxHome, market, code) {
   const file = path.join(tdxHome, 'vipdoc', market, 'lday', `${market}${code}.day`);
+  // 分母按品种：ETF 是 1000（报价 3 位小数），股票/指数是 100
+  const div = dayPriceDivisorOfFile(file);
   let buf;
   try { buf = fs.readFileSync(file); } catch { return []; }
   const n = Math.floor(buf.length / RECORD_BYTES);
@@ -212,10 +215,10 @@ export function readDayBars(tdxHome, market, code) {
     if (date === null) continue;
     out.push({
       date,
-      open: buf.readUInt32LE(off + 4) / 100,
-      high: buf.readUInt32LE(off + 8) / 100,
-      low: buf.readUInt32LE(off + 12) / 100,
-      close: buf.readUInt32LE(off + 16) / 100,
+      open: buf.readUInt32LE(off + 4) / div,
+      high: buf.readUInt32LE(off + 8) / div,
+      low: buf.readUInt32LE(off + 12) / div,
+      close: buf.readUInt32LE(off + 16) / div,
     });
   }
   return out.sort((a, b) => a.date - b.date);

@@ -20,6 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { BarsClient, PERIOD } from '../market-bars.js';
+import { splitKindArgs, makeAccept } from './kinds-filter.mjs';
 
 const TDX = 'D:\\MyTools\\new_tdx';
 const RECORD_BYTES = 32;
@@ -343,7 +344,7 @@ async function fetchAll5min(client, market, code) {
 
 /* ---------------------------------------------------------- 收集目标 */
 
-function collectTargets(opt) {
+function collectTargets(opt, accept) {
   let targets = [];
   if (opt.symbols) {
     targets = opt.symbols.map((s) => ({ market: s.slice(0, 2), code: s.slice(2) }));
@@ -362,9 +363,8 @@ function collectTargets(opt) {
         if (!f.endsWith('.lc5')) continue;
         const code = f.slice(2, 8);
         if (!/^\d{6}$/.test(code)) continue;
-        if (mk === 'sh' && !/^(60|68|51|58)/.test(code)) continue;
-        if (mk === 'sz' && !/^(00|30|15)/.test(code)) continue;
-        if (mk === 'bj' && !/^(43|83|87|92)/.test(code)) continue;
+        // 品种过滤：与其它数据工具保持一致（指数主站接口不兼容，见 kinds-filter）
+        if (!accept(mk, code)) continue;
         targets.push({ market: mk, code });
       }
     }
@@ -382,7 +382,9 @@ function collectTargets(opt) {
 /* ---------------------------------------------------------- 主流程 */
 
 async function main() {
-  const opt = parseArgs(process.argv.slice(2));
+  const { rest: kindRest, modes: kindModes } = splitKindArgs(process.argv.slice(2));
+  const opt = parseArgs(kindRest);
+  const accept = makeAccept(kindModes);
   const progress = loadProgress();
 
   // 状态查看
@@ -422,7 +424,7 @@ async function main() {
   if (opt.retryFailed) console.log(`只重试失败项`);
   console.log('');
 
-  let targets = collectTargets(opt);
+  let targets = collectTargets(opt, accept);
   if (targets.length === 0) {
     console.error('没有目标标的');
     process.exit(1);

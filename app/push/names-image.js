@@ -74,6 +74,8 @@ export async function findPython() {
  *   names: string[],
  *   chase?: boolean[],     // 与 names 等长，true 表示追高（红色 + ! 标记）
  *   gradeS?: boolean[],    // 与 names 等长，true 表示 S 级跌幅（金色 + ★ 标记）
+ *   times?: string[],      // 与 names 等长，买入时间（如 "2026-12-15 15:00"）
+ *                          // 传入后图片按 15 分钟分组，组间用横线隔开
  *   outputPath?: string,
  * }} options
  * @returns {Promise<{ok: boolean, path?: string, error?: string}>}
@@ -108,6 +110,8 @@ export async function generateNamesImage(options) {
       names: options.names,
       chase: fill(options.chase),
       grade_s: fill(options.gradeS),
+      // 买入时间（与 names 等长）：图片按 15 分钟时间分组，最新的一组在上
+      times: Array.isArray(options.times) ? options.times.slice(0, options.names.length) : [],
     }, null, 2),
     'utf8',
   );

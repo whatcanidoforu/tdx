@@ -47,6 +47,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { splitKindArgs, makeAccept, describeKinds } from './kinds-filter.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, '..');
@@ -277,12 +278,18 @@ function mergeRecords(local, server) {
   for (const r of local) map.set(key(r), r);
   let added = 0;
   let updated = 0;
+  // 价格比较先取整到「厘」（0.001 元）：.lc5 存 float32，
+  // 读出来是 10.420000076293945，而主站返回 10.42，
+  // 直接 !== 会永远为真 → 每条重叠记录都算「更新」（实测 518 万条假更新）。
+  const q = (v) => Math.round(Number(v) * 1000);
   for (const r of server) {
     const k = key(r);
     if (map.has(k)) {
       const old = map.get(k);
       // 数值有变化才算更新
-      if (old.close !== r.close || old.high !== r.high || old.low !== r.low) updated += 1;
+      if (q(old.close) !== q(r.close) || q(old.high) !== q(r.high) || q(old.low) !== q(r.low)) {
+        updated += 1;
+      }
       map.set(k, r);
     } else {
       map.set(k, r);
@@ -365,7 +372,9 @@ async function ensureConnected(client, quiet = false) {
 /* ---------------------------------------------------------- 主流程 */
 
 async function main() {
-  const opt = parseArgs(process.argv.slice(2));
+  const { rest: kindRest, modes: kindModes } = splitKindArgs(process.argv.slice(2));
+  const opt = parseArgs(kindRest);
+  const accept = makeAccept(kindModes);
   const target = opt.targetDate ?? todayCompact();
 
   console.log('='.repeat(70));
@@ -393,7 +402,9 @@ async function main() {
     for (const name of names) {
       if (!name.endsWith('.lc5')) continue;
       const code = name.slice(2, 8);
-      if (!/^\d{6}$/.test(code) || !def.re.test(code)) continue;
+      if (!/^\d{6}$/.test(code)) continue;
+      // 品种过滤：股票 + ETF（指数主站 K 线接口不兼容，见 kinds-filter 注释）
+      if (!accept(mk, code)) continue;
       if (opt.codes && !opt.codes.has(code)) continue;
       stat.total += 1;
       const file = path.join(dir, name);
@@ -409,7 +420,7 @@ async function main() {
   const minLocal = lastDateDist.size > 0
     ? Math.min(...[...lastDateDist.keys()].map(Number)) : null;
 
-  console.log(`扫描：${stat.total} 只股票`);
+  console.log(`扫描：${stat.total} 只（${describeKinds(kindModes)}）`);
   if (maxLocal !== null) {
     console.log(`  本地日期范围：${minLocal} ~ ${maxLocal}`);
     if (minLocal !== maxLocal) {
@@ -546,8 +557,16 @@ async function main() {
         }
         // 过滤掉开盘前的占位 bar（成交量为 0）
         const serverRecords = bars.map(fromServerBar).filter((r) => r !== null);
+        // 空占位：这类标的确实没有成交（从未交易/已退市 ETF 常见，如 sh512493），
+        // 归为「无数据」而不是「失败」——不是网络或工具的问题。
         if (serverRecords.length === 0) {
-          throw new Error('主站只返回空占位数据（未开盘？）');
+          stats.skip += 1;
+          progress.items[t.symbol] = {
+            status: 'no-data', note: 'server-placeholder-only', at: new Date().toISOString(),
+          };
+          if (!opt.quiet) console.log(`${prog} ${t.symbol} ○ 主站无成交数据（可能未上市/已退市）`);
+          success = true;
+          break;
         }
 
         const local = readLc5Records(t.file);

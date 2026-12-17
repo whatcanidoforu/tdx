@@ -1,5 +1,6 @@
 /** 验证深挖后的 5 分钟数据与日线一致性 */
 import fs from 'node:fs';
+import { dayPriceDivisorOfFile } from '../security-type.js';
 import path from 'node:path';
 
 const TDX = 'D:\\MyTools\\new_tdx';
@@ -41,6 +42,7 @@ function aggLc5(file) {
 
 /** 读 .day */
 function readDay(file) {
+  const div = dayPriceDivisorOfFile(file);
   const buf = fs.readFileSync(file);
   const n = Math.floor(buf.length / RB);
   const out = new Map();
@@ -49,10 +51,10 @@ function readDay(file) {
     const date = buf.readUInt32LE(off);
     if (date < 19900101 || date > 21001231) continue;
     out.set(date, {
-      o: buf.readUInt32LE(off + 4) / 100,
-      h: buf.readUInt32LE(off + 8) / 100,
-      l: buf.readUInt32LE(off + 12) / 100,
-      c: buf.readUInt32LE(off + 16) / 100,
+      o: buf.readUInt32LE(off + 4) / div,
+      h: buf.readUInt32LE(off + 8) / div,
+      l: buf.readUInt32LE(off + 12) / div,
+      c: buf.readUInt32LE(off + 16) / div,
     });
   }
   return out;

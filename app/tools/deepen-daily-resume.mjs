@@ -42,6 +42,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { splitKindArgs, makeAccept, describeKinds } from './kinds-filter.mjs';
+import { dayPriceDivisorOfFile } from '../security-type.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, '..');
@@ -131,6 +133,7 @@ function printHelp() {
 
 /** 读 .day 全部记录 */
 function readDayRecords(file) {
+  const div = dayPriceDivisorOfFile(file);
   let buf;
   try { buf = fs.readFileSync(file); } catch { return []; }
   const n = Math.floor(buf.length / RECORD_BYTES);
@@ -141,10 +144,10 @@ function readDayRecords(file) {
     if (date < 19900101 || date > 21001231) continue;
     out.push({
       date,
-      open: buf.readUInt32LE(off + 4) / 100,
-      high: buf.readUInt32LE(off + 8) / 100,
-      low: buf.readUInt32LE(off + 12) / 100,
-      close: buf.readUInt32LE(off + 16) / 100,
+      open: buf.readUInt32LE(off + 4) / div,
+      high: buf.readUInt32LE(off + 8) / div,
+      low: buf.readUInt32LE(off + 12) / div,
+      close: buf.readUInt32LE(off + 16) / div,
       amount: buf.readFloatLE(off + 20),
       volume: buf.readUInt32LE(off + 24),
     });
@@ -153,16 +156,16 @@ function readDayRecords(file) {
 }
 
 /** 编码 .day */
-function encodeDayRecords(records) {
+function encodeDayRecords(records, div) {
   const buf = Buffer.alloc(records.length * RECORD_BYTES);
   for (let i = 0; i < records.length; i += 1) {
     const r = records[i];
     const off = i * RECORD_BYTES;
     buf.writeUInt32LE(r.date, off);
-    buf.writeUInt32LE(Math.round(r.open * 100), off + 4);
-    buf.writeUInt32LE(Math.round(r.high * 100), off + 8);
-    buf.writeUInt32LE(Math.round(r.low * 100), off + 12);
-    buf.writeUInt32LE(Math.round(r.close * 100), off + 16);
+    buf.writeUInt32LE(Math.round(r.open * div), off + 4);
+    buf.writeUInt32LE(Math.round(r.high * div), off + 8);
+    buf.writeUInt32LE(Math.round(r.low * div), off + 12);
+    buf.writeUInt32LE(Math.round(r.close * div), off + 16);
     buf.writeFloatLE(r.amount ?? 0, off + 20);
     buf.writeUInt32LE(encodeVolume(r.volume), off + 24);
   }
@@ -275,7 +278,11 @@ async function ensureConnected(client, quiet = false) {
 /* ---------------------------------------------------------- 主流程 */
 
 async function main() {
-  const opt = parseArgs(process.argv.slice(2));
+  // 日线工具默认不碰可转债：转债 .day 的分母本身不统一
+  // （实测 sh110081 是 ×100，sh110076 是 ×10000），写错会污染数据
+  const { rest: kindRest, modes: kindModes } = splitKindArgs(process.argv.slice(2), { bond: 'no' });
+  const opt = parseArgs(kindRest);
+  const accept = makeAccept(kindModes);
 
   console.log('='.repeat(70));
   console.log('深挖日线历史（向前补更早）');
@@ -294,7 +301,9 @@ async function main() {
     for (const name of names) {
       if (!name.endsWith('.day')) continue;
       const code = name.slice(2, 8);
-      if (!/^\d{6}$/.test(code) || !def.re.test(code)) continue;
+      if (!/^\d{6}$/.test(code)) continue;
+      // 品种过滤：股票 + ETF（指数主站 K 线接口不兼容，见 kinds-filter 注释）
+      if (!accept(mk, code)) continue;
       if (opt.codes && !opt.codes.has(code)) continue;
       const file = path.join(dir, name);
       const first = firstDateOf(file);
@@ -303,7 +312,7 @@ async function main() {
     }
   }
 
-  console.log(`扫描：${allStocks.length} 只`);
+  console.log(`扫描：${allStocks.length} 只（${describeKinds(kindModes)}）`);
   const firstDist = new Map();
   for (const s of allStocks) firstDist.set(s.first, (firstDist.get(s.first) ?? 0) + 1);
   console.log('  最早日期分布（前 5）：');
@@ -462,7 +471,7 @@ async function main() {
       }
 
       const tmp = `${s.file}.tmp`;
-      fs.writeFileSync(tmp, encodeDayRecords(merged));
+      fs.writeFileSync(tmp, encodeDayRecords(merged, dayPriceDivisorOfFile(t.file)));
       const verify = readDayRecords(tmp);
       if (verify.length !== merged.length) {
         fs.unlinkSync(tmp);

@@ -15,7 +15,7 @@
  * @module dsh-tdx/app/hybrid-source
  */
 
-import { readLc5As, readDayFile } from './lc5-reader.js';
+import { readLc5As, readLc5AsRange, readDayFile } from './lc5-reader.js';
 import { TdxConnection } from './tdx-protocol.js';
 import { buildBarsRequest, parseBars, PERIOD } from './market-bars.js';
 import { analyzeGap, applyPatch, filterByDates, sanitizeBars } from './gap-filler.js';
@@ -80,6 +80,8 @@ export function mergeBars(local, tail) {
  *   hosts?: string[],
  *   concurrency?: number,
  *   tailCount?: number,
+ *   localTailRecords?: number,
+ *   gapProbeCount?: number,
  *   today?: string,
  *   log?: (line: string) => void,
  * }} options
@@ -88,8 +90,16 @@ export function mergeBars(local, tail) {
 export async function fetchBarsHybrid(options) {
   const targets = options.targets;
   const hosts = options.hosts ?? [...HYBRID_HOSTS];
-  const concurrency = Math.min(options.concurrency ?? 5, hosts.length);
+  // 允许并发数超过主机数：worker 按 hosts[i % len] 分配，等于每台主机开多条连接。
+  // 实测 5 → 12 时主站未拒绝，拉取阶段近似线性加快。
+  const concurrency = Math.max(1, Math.min(options.concurrency ?? 5, hosts.length * 2));
   const tailCount = options.tailCount ?? DEFAULT_TAIL;
+  // 本地只读尾部 N 根原始记录（0 = 读全部）。
+  //   盘中扫描只看最近几十天，读 2400 根比读全量（2 万+ 根）快一个量级。
+  //   带 startDate/endDate 时按日期锚定（否则扫历史日期会读到尾部最新数据）。
+  const localTailRecords = options.localTailRecords ?? 0;
+  const localStartDate = options.localStartDate ?? null;
+  const localEndDate = options.localEndDate ?? null;
   const category = options.category ?? PERIOD.MIN15;
   const groupSize = options.groupSize === undefined ? 3 : options.groupSize;
   const today = options.today ?? localToday();
@@ -141,7 +151,11 @@ export async function fetchBarsHybrid(options) {
       let local = [];
       if (target.file) {
         try {
-          local = groupSize === null ? readDayFile(target.file) : readLc5As(target.file, groupSize);
+          local = groupSize === null
+            ? readDayFile(target.file)
+            : (localTailRecords > 0 && localStartDate && localEndDate
+              ? readLc5AsRange(target.file, groupSize, localStartDate, localEndDate, localTailRecords)
+              : readLc5As(target.file, groupSize, localTailRecords));
         } catch {
           local = [];
         }

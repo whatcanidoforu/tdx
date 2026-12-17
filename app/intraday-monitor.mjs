@@ -2,8 +2,8 @@
 /**
  * 盘中定时监控 —— 在指定时点扫描当天买点并推送到钉钉。
  *
- * 时间点（每个 15 分钟 K 线收盘后 1 分钟）：
- *   09:46 10:01 10:16 10:31 10:46 11:01 11:16 11:31
+ * 时间点（每个 15 分钟 K 线收盘后 0.5 分钟）：
+ *   09:45:30 10:00:30 10:15:30 ...
  *   13:16 13:31 13:46 14:01 14:16 14:31 14:46 15:01
  *
  * 每个时点执行：
@@ -14,7 +14,7 @@
  *   node intraday-monitor.mjs                    常驻，到点自动执行
  *   node intraday-monitor.mjs --once             立即执行一次（测试用）
  *   node intraday-monitor.mjs --once --force     忽略交易日/时间限制，强制跑一次
- *   node intraday-monitor.mjs --times=09:46,10:01 自定义时点
+ *   node intraday-monitor.mjs --times=09:45:30,10:00:30 自定义时点（支持到秒）
  *
  * 配置文件（自动创建）：push/config.json
  *
@@ -38,10 +38,11 @@ const STATE_FILE = join(APP_DIR, 'push', 'state.json');
 const LOG_DIR = join(APP_DIR, 'logs');
 const OUT_DIR = join(APP_DIR, 'intraday-output');
 
-/** 默认时点：每个 15 分钟 K 线收盘后 1 分钟。 */
+/** 默认时点：每个 15 分钟 K 线收盘后 0.5 分钟。
+ *  15 分钟 K 线收盘在 :45 / :00 / :15 / :30，收盘后 30 秒取数（原为 +1 分钟）。 */
 export const DEFAULT_TIMES = Object.freeze([
-  '09:46', '10:01', '10:16', '10:31', '10:46', '11:01', '11:16', '11:31',
-  '13:16', '13:31', '13:46', '14:01', '14:16', '14:31', '14:46', '15:01',
+  '09:45:30', '10:00:30', '10:15:30', '10:30:30', '10:45:30', '11:00:30', '11:15:30', '11:30:30',
+  '13:15:30', '13:30:30', '13:45:30', '14:00:30', '14:15:30', '14:30:30', '14:45:30', '15:00:30',
 ]);
 
 /**
@@ -55,9 +56,9 @@ export const DEFAULT_TIMES = Object.freeze([
  *   同时留在内存里，需要约 20 GB，7 GB 堆直接 OOM。
  *   流式模式边读边扫、用完即弃，实测 7 GB 堆稳定跑通。
  *
- * --sort=score：
- *   按综合评级排序（S 级跌幅≥2.24% 且 连涨1天在最前），
- *   钉钉和 xlsx 打开即可看到重点标的。
+ * --sort=time：
+ *   按买入时间倒序（最新买点在最前），钉钉文案、名称图片和 xlsx 保持同一顺序。
+ *   （曾经用 --sort=score，但那样同一只股票的时间会乱跳，不便按时间跟踪。）
  *
  * 故意不加 --min-daily-delta：
  *   该阈值为规避「盘中信号收盘消失」而设，但实测会过滤掉 77%~90% 的信号
@@ -75,7 +76,14 @@ const SCAN_ARGS = Object.freeze([
   '--daily-hj10-down=null', // false true null
   '--daily-macd-down=null', // false true null
   '--stream',
-  '--sort=score',
+  // 按买入时间倒序（最新买点在最前），与钉钉文案/图片/xlsx 保持一致
+  '--sort=time',
+  // 速度优化（实测 97 秒 → 27 秒，结果完全一致）：
+  //   1) 本地只读尾部 2400 根（约 50 天），不再每次读全量 2 万+ 根
+  //   2) 并发 12（6 台主机 × 2 连接），拉取阶段近似线性加快
+  //   注意：--gap-probe 不能调小（实测 80 会让结果从 111 变 112），保持默认 400
+  '--tail-bars=2400',
+  '--concurrency=12',
 ]);
 
 /* ------------------------------------------------------------ 工具 */
@@ -126,6 +134,34 @@ export function resolveTradingDate(now = new Date()) {
 /** 当前时钟 HH:mm。 */
 function clock(now = new Date()) {
   return `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+}
+
+/** 当前时钟 HH:mm:ss。 */
+function clockSec(now = new Date()) {
+  return `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+}
+
+/** 把 "HH:MM" 或 "HH:MM:SS" 解析成当天秒数。 */
+export function parseClockSeconds(t) {
+  const parts = String(t).split(':').map(Number);
+  return (parts[0] ?? 0) * 3600 + (parts[1] ?? 0) * 60 + (parts[2] ?? 0);
+}
+
+/** 当天秒数。 */
+function nowSeconds(now = new Date()) {
+  return now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+}
+
+/** 距离下一个时点还有多少毫秒（今天剩余优先，否则明天第一个）。 */
+function msUntilNextTime(sortedTimes, now = new Date()) {
+  const nowSec = nowSeconds(now);
+  const ms = now.getMilliseconds();
+  for (const t of sortedTimes) {
+    const s = parseClockSeconds(t);
+    if (s > nowSec) return (s - nowSec) * 1000 - ms;
+  }
+  const first = parseClockSeconds(sortedTimes[0] ?? '00:00');
+  return (86400 - nowSec + first) * 1000 - ms;
 }
 
 /** 是否周末。 */
@@ -321,10 +357,12 @@ function readdirNames(dir) {
  * @returns {number}
  */
 function countCsvRows(outDir) {
-  const csvs = readdirNames(outDir).filter((name) => name.endsWith('.csv') && !name.includes('统计'));
-  if (csvs.length === 0) return 0;
+  // 与 findOutputFiles 保持一致：按修改时间取最新，不能用文件名排序
+  // （同一天可能同时存在 _drop2.csv 等不同参数的历史产物）
+  const csv = findOutputFiles(outDir).csv;
+  if (!csv) return 0;
   try {
-    const content = readFileSync(join(outDir, csvs[csvs.length - 1]), 'utf8').replace(/^\uFEFF/, '');
+    const content = readFileSync(csv, 'utf8').replace(/^\uFEFF/, '');
     const lines = content.split(/\r?\n/).filter(Boolean);
     return Math.max(0, lines.length - 1);
   } catch {
@@ -361,12 +399,15 @@ function parseHitsFromLog(stdout) {
  *   日线：HJ10Δ / MACDΔ（反转评价由推送侧用这两个值算）
  *   多周期：30/60/120分 与 日线的 HJ10态、MACD态
  */
-function parseHitsFromCsv(outDir) {
-  const csvs = readdirNames(outDir).filter((name) => name.endsWith('.csv') && !name.includes('统计'));
-  if (csvs.length === 0) return [];
+export function parseHitsFromCsv(outDir) {
+  // 按修改时间取最新（与 findOutputFiles 一致）。
+  // 曾经按文件名排最后一个，会误选 _drop2.csv 这类历史文件：
+  // 实测 2026-12-16 出现「xlsx 111 只 / 钉钉图片 36 只」不一致。
+  const csvPath = findOutputFiles(outDir).csv;
+  if (!csvPath) return [];
   let content;
   try {
-    content = readFileSync(join(outDir, csvs[csvs.length - 1]), 'utf8').replace(/^\uFEFF/, '');
+    content = readFileSync(csvPath, 'utf8').replace(/^\uFEFF/, '');
   } catch {
     return [];
   }
@@ -449,6 +490,14 @@ function parseHitsFromCsv(outDir) {
       chain: [],
     });
   }
+  // 统一按「买入时间」倒序（最新在上，旧的在下）。
+  // 这样推送文案、名称图片、以及透传给钉钉的 xlsx 都是同一个顺序。
+  hits.sort((a, b) => {
+    const ta = a.buyDatetime ?? '';
+    const tb = b.buyDatetime ?? '';
+    if (ta === tb) return 0;
+    return ta < tb ? 1 : -1;
+  });
   return hits;
 }
 
@@ -504,7 +553,7 @@ async function runOnce(options) {
     });
   } catch (error) {
     log(`✘ 扫描失败：${error.message}`);
-    if (config.webhook) {
+    if (options.push !== false && config.webhook) {
       await sendText({
         webhook: config.webhook,
         keyword: config.keyword,
@@ -520,6 +569,15 @@ async function runOnce(options) {
   const hits = parseHitsFromCsv(scanResult.outDir);
   const files = findOutputFiles(scanResult.outDir);
   log(`  当天买点：${hits.length} 只`);
+
+  // --push=false：只扫描 + 本地保存文件，不发任何钉钉消息
+  if (options.push === false) {
+    log('  推送已关闭（--push=false），结果仅保存在本地');
+    if (files.xlsx) log(`     xlsx：${files.xlsx}`);
+    if (files.csv) log(`     csv ：${files.csv}`);
+    log(`── 执行结束 ${clock()} ──`);
+    return { ok: true, hits: hits.length, pushed: false, outDir: scanResult.outDir };
+  }
 
   // 3. 推送
   //
@@ -633,6 +691,8 @@ async function runOnce(options) {
               return Number.isFinite(absDrop) && absDrop >= 2.24
                 && Number.isFinite(days) && days === 1;
             }),
+            // 买入时间：图片按 15 分钟分组显示（最新一组在上）
+            times: hits.map((hit) => hit.buyDatetime ?? ''),
             outputPath: join(OUT_DIR, dateCompact, 'names.png'),
           });
           if (!imageResult.ok) {
@@ -711,12 +771,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* ------------------------------------------------------------ 常驻调度 */
 
-function printBanner(times, extraArgs = []) {
+function printBanner(times, extraArgs = [], push = null) {
   console.log('══════════════════════════════════════════');
   console.log('  盘中监控 - HJ10 底背离定时扫描');
   console.log('══════════════════════════════════════════');
   console.log('');
-  console.log('  执行时点（每个 15 分钟 K 线收盘后 1 分钟）：');
+  console.log('  执行时点（每个 15 分钟 K 线收盘后 30 秒）：');
   console.log(`    ${times.slice(0, 8).join('  ')}`);
   console.log(`    ${times.slice(8).join('  ')}`);
   console.log('');
@@ -726,6 +786,9 @@ function printBanner(times, extraArgs = []) {
   }
   console.log('  日期范围：当天 ~ 当天');
   console.log('  推送目标：钉钉（xlsx 工作通知 + 群文字摘要）');
+  if (push === false) {
+    console.log('  ⚠️ 推送已关闭（--push=false）：只扫描、本地保存，不发钉钉');
+  }
   console.log('');
   console.log('  按 Ctrl+C 停止');
   console.log('══════════════════════════════════════════');
@@ -743,7 +806,7 @@ async function runDaemon(options) {
   const times = options.times ?? config.times ?? [...DEFAULT_TIMES];
   const sorted = [...times].sort();
 
-  printBanner(sorted, options.scanArgs ?? []);
+  printBanner(sorted, options.scanArgs ?? [], options.push ?? null);
   log('✔ 监控已启动，程序会一直运行，请保持窗口开着（可最小化）');
 
   // 局域网服务：默认不启用（文件走钉钉工作通知，不需要本地下载）
@@ -778,7 +841,7 @@ async function runDaemon(options) {
   for (;;) {
     if (stopped) break;
     const now = new Date();
-    const nowClock = clock(now);
+    const nowSec = nowSeconds(now);
 
     // 每周/每日状态提示（首次启动立即打印，之后每 10 分钟一次）
     if (Date.now() - lastStatusAt > 10 * 60 * 1000) {
@@ -787,28 +850,36 @@ async function runDaemon(options) {
       log(`  ⏳ ${status}`);
     }
 
-    if (sorted.includes(nowClock)) {
-      const fireKey = `${todayCompact(now)}|${nowClock}`;
-      if (lastFiredKey !== fireKey) {
-        lastFiredKey = fireKey;
-        try {
-          await runOnce({
-            log,
-            config,
-            lanPort: lanServer?.port ?? config.lanServerPort ?? 8899,
-            dateOverride: options.dateOverride,
-            force: options.force,
-            scanArgs: options.scanArgs ?? [],
-          });
-        } catch (error) {
-          log(`✘ 执行异常：${error.message}`);
+    // 到点判断：按秒比较（支持 HH:MM 与 HH:MM:SS）。
+    // 允许 2 秒容差，避免定时器抖动导致错过。
+    for (const t of sorted) {
+      const target = parseClockSeconds(t);
+      if (nowSec >= target && nowSec <= target + 2) {
+        const fireKey = `${todayCompact(now)}|${t}`;
+        if (lastFiredKey !== fireKey) {
+          lastFiredKey = fireKey;
+          try {
+            await runOnce({
+              log,
+              config,
+              lanPort: lanServer?.port ?? config.lanServerPort ?? 8899,
+              dateOverride: options.dateOverride,
+              force: options.force,
+              scanArgs: options.scanArgs ?? [],
+              push: options.push,
+            });
+          } catch (error) {
+            log(`✘ 执行异常：${error.message}`);
+          }
+          break;
         }
       }
     }
 
-    // 睡到下一分钟开头（对齐到 :00，避免累计漂移）
-    const msToNextMinute = 60 * 1000 - (Date.now() % (60 * 1000));
-    await sleep(Math.max(1000, msToNextMinute));
+    // 睡到下一个时点（最长 1 秒轮询，保证秒级精度；空闲时可睡到下一个整秒）
+    const msUntil = msUntilNextTime(sorted, new Date());
+    const wait = msUntil > 1000 ? 1000 : Math.max(50, msUntil);
+    await sleep(wait);
   }
 }
 
@@ -820,18 +891,19 @@ async function runDaemon(options) {
  * @returns {string}
  */
 function describeNextRun(sortedTimes, now, force = false) {
-  const nowClock = clock(now);
+  const nowSec = nowSeconds(now);
   const weekdayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   const todayName = weekdayNames[now.getDay()];
   const trading = resolveTradingDate(now);
 
-  const remainingToday = sortedTimes.filter((t) => t > nowClock);
+  const remainingToday = sortedTimes.filter((t) => parseClockSeconds(t) > nowSec);
 
   // 今天还有时点
   if (remainingToday.length > 0) {
     const next = remainingToday[0];
-    const [nh, nm] = next.split(':').map(Number);
-    const minutes = (nh * 60 + nm) - (now.getHours() * 60 + now.getMinutes());
+    const target = parseClockSeconds(next);
+    const seconds = target - nowSec;
+    const minutes = Math.max(1, Math.ceil(seconds / 60));
     const dateHint = trading.isToday
       ? '扫描今天的行情'
       : `扫描 ${trading.dateDash}（最近的交易日）的行情`;
@@ -866,6 +938,8 @@ function isMainModule() {
 function parseCliArgs(argv) {
   const options = {
     once: false, force: false, times: null, help: false, dryRun: false,
+    // 是否推送钉钉：null = 未指定（按 config 走），true/false = 强制
+    push: null,
     // 未识别的参数原样透传给扫描器，会拼在 SCAN_ARGS 之后（后者优先覆盖）
     scanArgs: [],
   };
@@ -873,7 +947,16 @@ function parseCliArgs(argv) {
     if (arg === '--once') options.once = true;
     else if (arg === '--force') options.force = true;
     else if (arg === '--dry-run' || arg === '--print-args') options.dryRun = true;
-    else if (arg === '--help' || arg === '-h') options.help = true;
+    else if (arg === '--no-push') options.push = false;
+    else if (arg.startsWith('--push=')) {
+      const raw = arg.slice(7).trim().toLowerCase();
+      if (raw === 'true' || raw === '1' || raw === 'yes' || raw === 'on') options.push = true;
+      else if (raw === 'false' || raw === '0' || raw === 'no' || raw === 'off') options.push = false;
+      else {
+        // 记到 scanArgs 会让扫描器报错；这里直接抛，提示更清楚
+        throw new Error(`--push 的取值只能是 true 或 false，收到: ${arg.slice(7)}`);
+      }
+    } else if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg.startsWith('--date=')) options.dateOverride = arg.slice(7);
     else if (arg.startsWith('--times=')) {
       options.times = arg.slice(8).split(',').map((t) => t.trim()).filter(Boolean);
@@ -896,8 +979,13 @@ function printHelp() {
     '  node intraday-monitor.mjs              常驻，到点自动执行',
     '  node intraday-monitor.mjs --once       立即执行一次（测试）',
     '  node intraday-monitor.mjs --once --force  忽略交易日限制强制跑',
-    '  node intraday-monitor.mjs --times=09:46,10:01  自定义时点',
+    '  node intraday-monitor.mjs --times=09:45:30,10:00:30  自定义时点（支持 HH:MM:SS）',
     '  node intraday-monitor.mjs --port=8899  局域网服务端口',
+    '',
+    '推送开关：',
+    '  --push=true    正常推送（默认）',
+    '  --push=false   只扫描 + 本地保存，不发任何钉钉消息',
+    '  --no-push      等价于 --push=false',
     '',
     '覆盖扫描参数（未识别的参数会透传给扫描器，并覆盖上面的默认值）：',
     '  node intraday-monitor.mjs --once --daily-hj10-down=null',
@@ -953,6 +1041,7 @@ async function main() {
       dateOverride: cli.dateOverride,
       force: cli.force,
       scanArgs: cli.scanArgs,
+      push: cli.push,
     });
     return;
   }
@@ -964,6 +1053,7 @@ async function main() {
     force: cli.force,
     dateOverride: cli.dateOverride,
     scanArgs: cli.scanArgs,
+    push: cli.push,
   });
 }
 

@@ -24,6 +24,7 @@
 
 import { closeSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { classifySecurity, SECURITY_KIND } from './security-type.js';
 
 const DEFAULT_TDX_HOME = 'D:\\MyTools\\new_tdx';
 const RECORD_BYTES = 32;
@@ -219,8 +220,11 @@ export function scanMarket(tdxHome, market, period, options = {}) {
     const match = /^[a-z]{2}(\d{6})\.(?:lc5|day)$/i.exec(name);
     if (!match) continue;
     const code = match[1];
-    // 默认只统计个股（--all 时统计全部）
-    if (!options.all && !isStockCode(market, code)) continue;
+    // 默认统计股票 + ETF（--all 时连可转债/指数等一起统计）
+    if (!options.all) {
+      const kind = classifySecurity(market, code);
+      if (kind !== SECURITY_KIND.STOCK && kind !== SECURITY_KIND.ETF) continue;
+    }
     if (options.code && code !== options.code) continue;
     const range = readFileRange(join(dir, name), period);
     if (range.first === null || range.last === null) {
@@ -356,7 +360,7 @@ export async function runCheck(options) {
   log(`  目录：${options.tdxHome}`);
   const periodNames = options.periods.map((key) => PERIODS[key].label).join(' + ');
   log(`  检查：${periodNames}，市场：${options.markets.join('/')}`);
-  log(`  范围：${options.all ? '全部文件（含债券/ETF）' : '仅个股（排除债券/ETF，用 --all 看全部）'}`);
+  log(`  范围：${options.all ? '全部文件（含可转债/指数等）' : '股票 + ETF（用 --all 看全部品种）'}`);
   if (options.code) log(`  只查：${options.code.market}${options.code.code}`);
   log('');
 
