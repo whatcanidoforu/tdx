@@ -138,10 +138,12 @@ export function backtestSignal(bars15, buyIndex) {
   return {
     buyDate,
     buyTime: buyBar.time,
-    buyPrice: Number(buyPrice.toFixed(2)),
-    t0High: t0High === null ? null : Number(t0High.toFixed(2)),
-    t1High: t1High === null ? null : Number(t1High.toFixed(2)),
-    t2High: t2High === null ? null : Number(t2High.toFixed(2)),
+    // 价格统一保留 3 位小数：ETF / 可转债报价是 3 位（如 0.873），
+    // 用 toFixed(2) 会把 0.873 显示成 0.87，与用原始价算出的收益率对不上。
+    buyPrice: Number(buyPrice.toFixed(3)),
+    t0High: t0High === null ? null : Number(t0High.toFixed(3)),
+    t1High: t1High === null ? null : Number(t1High.toFixed(3)),
+    t2High: t2High === null ? null : Number(t2High.toFixed(3)),
     t0: pct(t0High),
     t1: pct(t1High),
     t2: pct(t2High),
@@ -151,13 +153,13 @@ export function backtestSignal(bars15, buyIndex) {
     // T日收盘涨跌幅%（相对前一交易日收盘价，行情软件口径）
     tDayChange,
     // 各交易日收盘价（便于核对/后续分析）
-    tPrevClose: prevClose === null ? null : Number(prevClose.toFixed(2)),
-    tClose: tClose === null ? null : Number(tClose.toFixed(2)),
-    t1Close: t1Close === null ? null : Number(t1Close.toFixed(2)),
-    t2Close: t2Close === null ? null : Number(t2Close.toFixed(2)),
+    tPrevClose: prevClose === null ? null : Number(prevClose.toFixed(3)),
+    tClose: tClose === null ? null : Number(tClose.toFixed(3)),
+    t1Close: t1Close === null ? null : Number(t1Close.toFixed(3)),
+    t2Close: t2Close === null ? null : Number(t2Close.toFixed(3)),
     // 次日/第三日开盘价（竞价买入成本）
-    t1Open: t1Open === null ? null : Number(t1Open.toFixed(2)),
-    t2Open: t2Open === null ? null : Number(t2Open.toFixed(2)),
+    t1Open: t1Open === null ? null : Number(t1Open.toFixed(3)),
+    t2Open: t2Open === null ? null : Number(t2Open.toFixed(3)),
     // 竞价买入收益（次日开盘买、当日最高卖）
     t1Auction,
     t2Auction: (t2High !== null && t2Open !== null && t2Open > 0)
@@ -165,7 +167,7 @@ export function backtestSignal(bars15, buyIndex) {
     // T+1 跳空（正=高开）
     t1Gap,
     // 信号新鲜度：信号出现时当天的涨幅
-    tOpen: tOpen === null ? null : Number(tOpen.toFixed(2)),
+    tOpen: tOpen === null ? null : Number(tOpen.toFixed(3)),
     signalFromOpen,
     signalFromPrev,
     // 卖出时机：各卖点相对买入价的收益率（%）

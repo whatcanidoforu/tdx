@@ -581,13 +581,13 @@ node --max-old-space-size=8192 hj-pivot-scanner.mjs --start=2026-01-01 --end=202
 
 .\启动盘中监控.bat --include-bond=yes --include-index=yes --include-etf=yes --min-drop=2
 .\测试推送.bat  --include-bond=yes --include-index=yes --include-etf=yes --min-drop=2
-.\启动盘中监控.bat --include-bond=yes --include-index=yes --include-etf=yes --min-drop=2
+node --max-old-space-size=8192 hj-pivot-scanner.mjs --start=2026-01-01 --end=2026-11-28 --th=20 --md=1 --rc=25 --no-dif --period=15 --stream --sort=time --tail-bars=2400 --daily-hj10-down=null --daily-macd-down=null --min-drop=2 --include-bond=yes --include-index=yes --include-etf=yes
 
 
 .\补全5分钟数据.bat
 .\补全日线数据.bat
 .\修复5分钟缺口.bat
-
+.\数据质量深度体检.bat
 
 
 
