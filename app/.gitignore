@@ -10,6 +10,8 @@ logs/
 hj-pivot-scan/
 intraday-output/
 data-check/
+# 持仓监控输出（每次运行生成，可随时重新生成，不入库）
+查询我的持仓股_输出/
 # 分析/回测的临时输出目录（st1/ 保留因为它含核心报告）
 big/
 st2/
